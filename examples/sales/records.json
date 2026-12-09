@@ -1,0 +1,132 @@
+{
+  "_comment": "Dates are relative: D+2T08:00 is two days from today at 08:00. Synthetic data for the mock system of record. No real carrier, load, person or system.",
+  "registry": {
+    "990001": {
+      "name": "Prairie Line Haulers",
+      "authority": "active"
+    },
+    "990002": {
+      "name": "Cold Creek Transport",
+      "authority": "active"
+    },
+    "990003": {
+      "name": "Mesa Flatbed Co",
+      "authority": "active"
+    },
+    "990004": {
+      "name": "Two Rivers Freight",
+      "authority": "active"
+    },
+    "990005": {
+      "name": "Lakeshore Cartage",
+      "authority": "active"
+    },
+    "990006": {
+      "name": "Idle Axle Logistics",
+      "authority": "inactive"
+    },
+    "990007": {
+      "name": "Red Oak Carriers",
+      "authority": "active"
+    },
+    "990008": {
+      "name": "Gulf Plains Logistics",
+      "authority": "active"
+    }
+  },
+  "collections": {
+    "loads": [
+      {
+        "load_id": "DEMO-1001",
+        "status": "open",
+        "origin": "Dallas, TX",
+        "destination": "Memphis, TN",
+        "equipment": "dry_van",
+        "pickup_at": "D+2T08:00",
+        "pickup_tz": "America/Chicago",
+        "posted_rate": 1850,
+        "max_rate": 2050,
+        "miles": 452,
+        "weight_lb": 38000
+      },
+      {
+        "load_id": "DEMO-1002",
+        "status": "open",
+        "origin": "Phoenix, AZ",
+        "destination": "Denver, CO",
+        "equipment": "reefer",
+        "pickup_at": "D+2T06:00",
+        "pickup_tz": "America/Phoenix",
+        "posted_rate": 2400,
+        "max_rate": 2700,
+        "miles": 821,
+        "weight_lb": 41000
+      },
+      {
+        "load_id": "DEMO-1003",
+        "status": "open",
+        "origin": "Tacoma, WA",
+        "destination": "Boise, ID",
+        "equipment": "flatbed",
+        "pickup_at": "D+3T10:00",
+        "pickup_tz": "America/Los_Angeles",
+        "posted_rate": 1200,
+        "max_rate": 1320,
+        "miles": 505,
+        "weight_lb": 44000
+      },
+      {
+        "load_id": "DEMO-1004",
+        "status": "open",
+        "origin": "Atlanta, GA",
+        "destination": "Chicago, IL",
+        "equipment": "dry_van",
+        "pickup_at": "D+3T07:00",
+        "pickup_tz": "America/New_York",
+        "posted_rate": 3100,
+        "max_rate": 3450,
+        "miles": 716,
+        "weight_lb": 36500
+      },
+      {
+        "load_id": "DEMO-1005",
+        "status": "open",
+        "origin": "Kansas City, MO",
+        "destination": "Omaha, NE",
+        "equipment": "dry_van",
+        "pickup_at": "D+4T09:00",
+        "pickup_tz": "America/Chicago",
+        "posted_rate": 950,
+        "max_rate": 1040,
+        "miles": 185,
+        "weight_lb": 22000
+      },
+      {
+        "load_id": "DEMO-1006",
+        "status": "open",
+        "origin": "Fresno, CA",
+        "destination": "Salt Lake City, UT",
+        "equipment": "reefer",
+        "pickup_at": "D+4T08:00",
+        "pickup_tz": "America/Los_Angeles",
+        "posted_rate": 2750,
+        "max_rate": 3000,
+        "miles": 812,
+        "weight_lb": 40000
+      },
+      {
+        "load_id": "DEMO-1007",
+        "status": "open",
+        "origin": "Dallas, TX",
+        "destination": "Memphis, TN",
+        "equipment": "dry_van",
+        "pickup_at": "D+2T13:00",
+        "pickup_tz": "America/Chicago",
+        "posted_rate": 1800,
+        "max_rate": 2000,
+        "miles": 452,
+        "weight_lb": 30000
+      }
+    ]
+  }
+}

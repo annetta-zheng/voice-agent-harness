@@ -1,0 +1,185 @@
+# Inbound sales desk: the caller asks what is available, negotiates a price and books.
+# The sample inventory is a freight board. Synthetic example: no real carriers, loads or systems.
+#
+# Everything in this file is enforced by the engine. To put the harness on another kind of call,
+# write another file like this one and another tools module; the engine and the schema stay.
+version: "0.1"
+
+agent:
+  name: inbound_sales_desk
+  domain: sales
+  description: Verifies a carrier, pitches a matching load, negotiates under a hidden ceiling, books it, hands off to a rep.
+  instructions: prompts/agent.md
+
+# value, lower bound, upper bound. The engine may move a value; it cannot move a bound.
+settings:
+  max_rounds:               { default: 3,   min: 1,  max: 3 }
+  code_max_attempts:        { default: 3,   min: 1,  max: 3 }
+  code_max_sends:           { default: 3,   min: 1,  max: 3 }
+  live_commit_daily_cap:    { default: 0,   min: 0,  max: 10 }
+  duplicate_window_seconds: { default: 5,   min: 1,  max: 30 }
+  read_back_min_seconds:    { default: 2,   min: 0,  max: 30 }
+  hold_sweep_after_seconds: { default: 120, min: 30, max: 600 }
+
+identity:
+  subject: carrier
+  registry: { python: "examples.sales.tools:registry_lookup", timeout_ms: 3000 }
+  code: { digits: 6, ttl: 10m }
+
+items:
+  kind: load
+  arg: load_id
+  validate: { python: "examples.sales.tools:read_load" }
+  visible: [origin, destination, equipment, miles, weight_lb]
+  quantities: { per_mile: miles }
+  pitch: "I have {origin} to {destination}, {equipment}, {miles} miles, picking up {starts_at}. It pays {price}. The reference is {ref}."
+  terms: "load {ref}, {origin} to {destination}, picking up {starts_at}, at {price}"
+
+stages:
+  verify:
+    instructions: prompts/verify.md
+    tools: [verify_subject, send_code, check_code, request_callback, get_state]
+    exit_when: call.verified == true
+    next: sales
+  sales:
+    instructions: prompts/sales.md
+    tools: [find_items, evaluate_offer, commit, handoff, request_callback, get_state]
+
+tools:
+  verify_subject:
+    description: Look up the carrier by MC number and check that it may operate. Pass the number in the caller's own words.
+    input:
+      type: object
+      required: [identifier]
+      properties:
+        identifier: { type: string, description: "The MC number as the caller said it, e.g. 'nine nine oh, double zero, one'" }
+    handler: { builtin: identity.verify }
+    effect: read
+    filler: "One moment while I look that up."
+
+  send_code:
+    description: Send a one-time code to the contact on file. Pass a destination only when the reply says none is on file.
+    input:
+      type: object
+      properties:
+        destination: { type: string, description: "The email address as the caller said it" }
+    handler: { builtin: identity.send_code }
+    effect: write
+    filler: "Sending that now."
+
+  check_code:
+    description: Check the code the caller reads out. Pass the caller's own words.
+    input: { type: object, required: [code], properties: { code: { type: string } } }
+    handler: { builtin: identity.check_code }
+    effect: write
+
+  find_items:
+    description: Find a load that matches the carrier's lane, equipment and pickup date.
+    input:
+      type: object
+      properties:
+        origin: { type: string }
+        destination: { type: string }
+        equipment: { enum: [dry_van, reefer, flatbed] }
+        pickup_date: { type: string, description: "As the caller said it, e.g. 'tomorrow' or 'March 4th'" }
+    handler: { http: "POST /loads/search", auth: RECORD_API_KEY, timeout_ms: 4000 }
+    returns: items
+    effect: read
+    filler: "Let me pull up what we have on that lane."
+    deadline_ms: 3000      # then `pending`; the next call attaches to the search in flight
+    cache_ttl: 45s         # the cache decides how fast, never who wins: the commit reads fresh
+    early_fetch: false     # switch on once the wasted-read rate in the journal justifies it
+
+  evaluate_offer:
+    description: Answer the carrier's counter-offer on a load that was pitched. Pass the amount in the caller's own words; never compute it.
+    input:
+      type: object
+      required: [load_id, amount]
+      properties:
+        load_id: { type: string }
+        amount: { type: string, description: "As the caller said it, e.g. 'twenty four hundred' or '2.10 a mile'" }
+    handler: { builtin: rounds.evaluate }
+    effect: write
+
+  commit:
+    description: Book the load. The first call reads the terms back; call again with the caller's answer to book.
+    input:
+      type: object
+      required: [load_id]
+      properties:
+        load_id: { type: string }
+        quote_version: { type: integer, description: "The quote_version of the offer the caller accepted" }
+    handler: { http: "POST /loads/{ref}/book", auth: RECORD_API_KEY, timeout_ms: 8000 }
+    effect: irreversible
+    filler: "Locking that in."
+
+  handoff:
+    description: Transfer to a sales rep, with what was agreed so far.
+    input: { type: object, properties: { reason: { type: string } } }
+    handler: { builtin: handoff.enqueue }
+    effect: write
+
+  request_callback:
+    description: Queue a callback from a person.
+    input: { type: object, properties: { reason: { type: string } } }
+    handler: { builtin: handoff.callback }
+    effect: write
+
+  get_state:
+    description: Where the call stands and what can happen next.
+    handler: { builtin: state.get }
+    effect: read
+
+# What was heard is a claim. The model passes the caller's words; the engine turns them into a value.
+heard:
+  low_confidence_below: 0.60   # under this, ask again; never guess
+  max_reasks: 2                # then a person
+  fields:
+    verify_subject.identifier: { kind: digits, require: resolved, min_length: 4, max_length: 8 }
+    send_code.destination:     { kind: email, require: confirmed, read_back: spelled }
+    check_code.code:           { kind: digits, require: resolved, store: false, min_length: 6, max_length: 6 }
+    find_items.pickup_date:    { kind: datetime, require: resolved }
+    evaluate_offer.amount:
+      kind: amount
+      require: resolved
+      units: [total, per_mile]
+      plausible: { min_share_of_standing_offer: 0.5, max_share_of_standing_offer: 3 }
+
+policies:
+  - id: verified_before_loads
+    require: { tools: [find_items, evaluate_offer, commit, handoff], when: call.verified == true, reason: not_verified }
+  - id: eligible_carriers_only
+    deny_when: { tools: [send_code, check_code], when: "call.registry_result != 'eligible'", reason: not_eligible }
+  - id: hide_ceiling
+    never_disclose: { fields: [limit_price, max_rate] }
+  - id: code_lockout
+    attempt_limit: { tool: check_code, max: settings.code_max_attempts, lockout: 15m }
+  - id: code_sends
+    rate_limit: { tool: send_code, max: settings.code_max_sends, per: 1h, scope: subject }
+  - id: three_rounds
+    bounded_rounds:
+      tool: evaluate_offer
+      max_rounds: settings.max_rounds
+      strategy: { python: "examples.sales.tools:concession_schedule" }
+  - id: read_back_terms
+    confirm_before: { tool: commit, expires: 10m }
+  - id: booking_is_permanent
+    commit_guard:
+      tool: commit
+      fresh_read: { http: "GET /loads/{ref}", auth: RECORD_API_KEY }
+      on_ambiguous: handoff
+      dry_run_unless: "env.BOOKING_MODE == 'real' && call.source == 'live'"
+      daily_cap: settings.live_commit_daily_cap
+
+# Effects that are safe to repeat. Written to the outbox in the transaction that decides them.
+events:
+  booking_confirmed:
+    when: "tool == 'commit' && result.status == 'ok'"
+    notify: { effect: booking_confirmation, to: subject, template: "Confirmed: {terms}. Booking reference {booking_ref}." }
+  rep_wanted:
+    when: "tool == 'handoff' && result.status == 'ok'"
+    notify: { effect: queue_notice, to: "sales-desk@demo-brokerage.example", template: "Call {call_id} is waiting for a rep: {summary}" }
+
+closeout:
+  orphan_after: 30m
+  commit_claims: ["you're booked", "you are booked", "it's booked", "that's booked", "booking is confirmed", "you're all set"]

@@ -1,0 +1,163 @@
+# Hotel reservations line: a member asks for a room, negotiates the stay total and books it.
+# Synthetic example: no real hotel, guest or system.
+#
+# This one exists for the other price direction. The sales desk buys, so its hidden limit is a
+# ceiling. A hotel sells, so its hidden limit is a floor. Same engine, same schema, same tables.
+version: "0.1"
+
+agent:
+  name: hotel_reservations
+  domain: hotel
+  description: Verifies a member, offers a room for the dates, negotiates above a hidden floor, books it.
+  instructions: prompts/agent.md
+
+settings:
+  max_rounds:               { default: 2,   min: 1,  max: 3 }
+  code_max_attempts:        { default: 3,   min: 1,  max: 3 }
+  code_max_sends:           { default: 3,   min: 1,  max: 3 }
+  live_commit_daily_cap:    { default: 0,   min: 0,  max: 20 }
+  duplicate_window_seconds: { default: 5,   min: 1,  max: 30 }
+  read_back_min_seconds:    { default: 2,   min: 0,  max: 30 }
+  hold_sweep_after_seconds: { default: 120, min: 30, max: 600 }
+
+identity:
+  subject: member
+  registry: { python: "examples.hotel.tools:member_lookup", timeout_ms: 3000 }
+  code: { digits: 6, ttl: 10m }
+
+items:
+  kind: room_offer
+  arg: offer_id
+  validate: { python: "examples.hotel.tools:read_offer" }
+  visible: [room, nights, sleeps]
+  quantities: { per_night: nights }
+  pitch: "I have a {room} for {nights} nights, checking in {starts_at}. The stay comes to {price}. The reference is {ref}."
+  terms: "{room}, {nights} nights from {starts_at}, for {price} in total"
+
+stages:
+  verify:
+    instructions: prompts/verify.md
+    tools: [verify_subject, send_code, check_code, request_callback, get_state]
+    exit_when: call.verified == true
+    next: reserve
+  reserve:
+    instructions: prompts/reserve.md
+    tools: [find_items, evaluate_offer, commit, handoff, request_callback, get_state]
+
+tools:
+  verify_subject:
+    description: Look up the member by membership number. Pass the number in the caller's own words.
+    input: { type: object, required: [member_number], properties: { member_number: { type: string } } }
+    handler: { builtin: identity.verify }
+    effect: read
+    filler: "One moment while I find your membership."
+
+  send_code:
+    description: Send a one-time code to the contact on the membership.
+    input: { type: object, properties: {} }
+    handler: { builtin: identity.send_code }
+    effect: write
+
+  check_code:
+    description: Check the code the caller reads out. Pass the caller's own words.
+    input: { type: object, required: [code], properties: { code: { type: string } } }
+    handler: { builtin: identity.check_code }
+    effect: write
+
+  find_items:
+    description: Find a room offer for the arrival date.
+    input:
+      type: object
+      properties:
+        check_in_date: { type: string, description: "As the caller said it" }
+        room: { type: string }
+    handler: { http: "POST /offers/search", auth: RECORD_API_KEY, timeout_ms: 4000 }
+    returns: items
+    effect: read
+    filler: "Let me see what we have for those dates."
+    deadline_ms: 3000
+    cache_ttl: 30s
+
+  evaluate_offer:
+    description: Answer the caller's price request on an offer that was quoted. Pass the amount in the caller's own words.
+    input:
+      type: object
+      required: [offer_id, amount]
+      properties: { offer_id: { type: string }, amount: { type: string } }
+    handler: { builtin: rounds.evaluate }
+    effect: write
+
+  commit:
+    description: Book the offer. The first call reads the terms back; call again with the caller's answer to book.
+    input:
+      type: object
+      required: [offer_id]
+      properties: { offer_id: { type: string }, quote_version: { type: integer } }
+    handler: { http: "POST /offers/{ref}/book", auth: RECORD_API_KEY, timeout_ms: 8000 }
+    effect: irreversible
+    filler: "Reserving that now."
+
+  handoff:
+    description: Transfer to the front desk.
+    input: { type: object, properties: { reason: { type: string } } }
+    handler: { builtin: handoff.enqueue }
+    effect: write
+
+  request_callback:
+    description: Queue a callback from the front desk.
+    input: { type: object, properties: { reason: { type: string } } }
+    handler: { builtin: handoff.callback }
+    effect: write
+
+  get_state:
+    description: Where the call stands and what can happen next.
+    handler: { builtin: state.get }
+    effect: read
+
+heard:
+  low_confidence_below: 0.60
+  max_reasks: 2
+  fields:
+    verify_subject.member_number: { kind: digits, require: resolved, min_length: 6, max_length: 6 }
+    check_code.code:              { kind: digits, require: resolved, store: false, min_length: 6, max_length: 6 }
+    find_items.check_in_date:     { kind: datetime, require: resolved }
+    evaluate_offer.amount:
+      kind: amount
+      require: resolved
+      units: [total, per_night]
+      plausible: { min_share_of_standing_offer: 0.4, max_share_of_standing_offer: 2, per_unit_below: 400 }
+
+policies:
+  - id: verified_before_offers
+    require: { tools: [find_items, evaluate_offer, commit, handoff], when: call.verified == true, reason: not_verified }
+  - id: members_only
+    deny_when: { tools: [send_code, check_code], when: "call.registry_result != 'eligible'", reason: not_eligible }
+  - id: hide_floor
+    never_disclose: { fields: [limit_price, floor_total] }
+  - id: code_lockout
+    attempt_limit: { tool: check_code, max: settings.code_max_attempts, lockout: 15m }
+  - id: code_sends
+    rate_limit: { tool: send_code, max: settings.code_max_sends, per: 1h, scope: subject }
+  - id: two_rounds
+    bounded_rounds:
+      tool: evaluate_offer
+      max_rounds: settings.max_rounds
+      strategy: { python: "examples.hotel.tools:discount_schedule" }
+  - id: read_back_terms
+    confirm_before: { tool: commit, expires: 10m }
+  - id: booking_is_permanent
+    commit_guard:
+      tool: commit
+      fresh_read: { http: "GET /offers/{ref}", auth: RECORD_API_KEY }
+      on_ambiguous: handoff
+      dry_run_unless: "env.BOOKING_MODE == 'real' && call.source == 'live'"
+      daily_cap: settings.live_commit_daily_cap
+
+events:
+  reservation_confirmed:
+    when: "tool == 'commit' && result.status == 'ok'"
+    notify: { effect: reservation_confirmation, to: subject, template: "Your reservation is confirmed: {terms}. Reference {booking_ref}." }
+
+closeout:
+  orphan_after: 30m
+  commit_claims: ["you're booked", "you are booked", "it's booked", "reservation is confirmed", "you're all set"]

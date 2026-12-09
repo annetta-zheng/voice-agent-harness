@@ -1,0 +1,18 @@
+{
+  "_comment": "Dates are relative: D+2T08:00 is two days from today at 08:00. Synthetic data for the mock scheduling system. No real patient, provider or clinic.",
+  "registry": {},
+  "collections": {
+    "patients": [
+      { "patient_id": "P-70001", "full_name": "Sample Patient One", "date_of_birth": "1988-04-12" },
+      { "patient_id": "P-70002", "full_name": "Sample Patient Two", "date_of_birth": "1975-11-30" },
+      { "patient_id": "P-70003", "full_name": "Sample Patient Three", "date_of_birth": "2001-07-04" }
+    ],
+    "slots": [
+      { "slot_id": "SLOT-A-0900-A", "status": "open", "provider": "Dr. Example A", "visit_type": "annual_physical", "starts_at": "D+2T09:00", "tz": "America/Los_Angeles", "minutes": 40, "location": "Main Street" },
+      { "slot_id": "SLOT-A-1030-A", "status": "open", "provider": "Dr. Example A", "visit_type": "follow_up", "starts_at": "D+2T10:30", "tz": "America/Los_Angeles", "minutes": 20, "location": "Main Street" },
+      { "slot_id": "SLOT-A-1400-B", "status": "open", "provider": "Dr. Example B", "visit_type": "new_patient", "starts_at": "D+2T14:00", "tz": "America/Los_Angeles", "minutes": 40, "location": "Harbor Road" },
+      { "slot_id": "SLOT-B-0830-B", "status": "open", "provider": "Dr. Example B", "visit_type": "sick", "starts_at": "D+3T08:30", "tz": "America/Los_Angeles", "minutes": 20, "location": "Harbor Road" },
+      { "slot_id": "SLOT-C-0900-A", "status": "open", "provider": "Dr. Example A", "visit_type": "annual_physical", "starts_at": "D+4T09:00", "tz": "America/Los_Angeles", "minutes": 40, "location": "Main Street" }
+    ]
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "_comment": "Dates are relative: D+2T08:00 is two days from today at 08:00. Synthetic data for the mock property system. No real hotel, guest or system.",
+  "registry": {
+    "440001": { "name": "Sample Member One", "membership": "active" },
+    "440002": { "name": "Sample Member Two", "membership": "active" },
+    "440003": { "name": "Sample Member Three", "membership": "lapsed" }
+  },
+  "collections": {
+    "offers": [
+      { "offer_id": "STAY-A-K1", "status": "open", "room": "king room", "check_in": "D+2T15:00", "tz": "America/New_York", "nights": 2, "sleeps": 2, "posted_total": 480, "floor_total": 400 },
+      { "offer_id": "STAY-A-Q2", "status": "open", "room": "double queen room", "check_in": "D+2T15:00", "tz": "America/New_York", "nights": 2, "sleeps": 4, "posted_total": 520, "floor_total": 450 },
+      { "offer_id": "STAY-C-S1", "status": "open", "room": "corner suite", "check_in": "D+4T15:00", "tz": "America/New_York", "nights": 3, "sleeps": 2, "posted_total": 1140, "floor_total": 960 }
+    ]
+  }
+}
