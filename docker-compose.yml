@@ -1,0 +1,100 @@
+# The whole thing on one machine:  docker compose up --build
+# No account, no key, no secret: the system of record and the mailbox are the mock, and the
+# passwords below exist only inside this compose network. For a server, see deploy/.
+#
+#   EXAMPLE=clinic docker compose up --build      (sales is the default; hotel is the third)
+#   make demo        a scripted call          make race      eight callers, one load
+#   make chaos       the failure fixtures     make test      unit tests + fixtures
+
+x-harness: &harness
+  build: .
+  image: voice-agent-harness:local
+  env_file: examples/${EXAMPLE:-sales}/example.env
+  environment: &env
+    HARNESS_DSN: "host=db user=harness_app password=local-engine dbname=harness"
+    HARNESS_CODE_KEY: local-only-code-key
+    HARNESS_RECORD_URL: http://record:8081
+    HARNESS_MAILBOX_URL: http://record:8081/mailbox
+    HARNESS_RECIPIENT_ALLOWLIST: ".example"          # codes and notices only go to the reserved .example domain
+    BOOKING_MODE: dry_run                            # nothing is ever booked for real from this file
+  restart: unless-stopped
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: harness
+      POSTGRES_PASSWORD: local-owner
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d harness"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Owner-side setup, once: load the schema, create the engine's login, seed the demo tenant,
+  # register the rules version. The only process that holds the owner credential.
+  init:
+    <<: *harness
+    command: ["python", "-m", "harness.admin", "init"]
+    environment:
+      <<: *env
+      HARNESS_ADMIN_DSN: "host=db user=postgres password=local-owner dbname=harness"
+      HARNESS_APP_PASSWORD: local-engine
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+
+  # The mock system of record: inventory, registry, booking endpoint, mailbox, fault injection.
+  record:
+    <<: *harness
+    command: ["uvicorn", "mock.app:app", "--host", "0.0.0.0", "--port", "8081"]
+    ports: ["8081:8081"]
+
+  engine:
+    <<: *harness
+    ports: ["8080:8080"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+      record: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Sweeps, reconciliation, the outbox, orphaned calls.
+  workers:
+    <<: *harness
+    command: ["python", "-m", "harness.workers"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+
+  # Journal -> OpenTelemetry. Prints spans to its log here; set OTEL_EXPORTER_OTLP_ENDPOINT to ship them.
+  exporter:
+    <<: *harness
+    command: ["python", "-m", "harness.exporter"]
+    environment:
+      <<: *env
+      HARNESS_EXPORT_CURSOR: /state/export-cursor
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+    volumes: [exportstate:/state]
+    depends_on:
+      init: { condition: service_completed_successfully }
+
+  # Tests and the chaos run, in the same image against the same database (fresh tenants, real roles).
+  lab:
+    <<: *harness
+    profiles: [tools]
+    command: ["python", "-m", "chaos.run"]
+    environment:
+      <<: *env
+      HARNESS_ADMIN_DSN: "host=db user=postgres password=local-owner dbname=harness"
+    depends_on:
+      init: { condition: service_completed_successfully }
+    restart: "no"
+
+volumes:
+  pgdata:
+  exportstate:

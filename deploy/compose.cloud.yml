@@ -1,0 +1,94 @@
+# The stack on one Linux VM, any provider. Driven by deploy/deploy.sh over Docker's SSH transport;
+# every value comes from deploy/.env (see .env.example), nothing is baked into the image.
+#
+# What is different from the local file: real secrets, a bearer key on the engine, no mock unless
+# you ask for it (COMPOSE_PROFILES=demo), and the database is not published outside the network.
+
+x-harness: &harness
+  build:
+    context: ..
+  image: voice-agent-harness:${IMAGE_TAG:-deployed}
+  environment: &env
+    HARNESS_DSN: ${HARNESS_DSN:-host=db user=harness_app password=${HARNESS_APP_PASSWORD} dbname=harness}
+    HARNESS_TENANT_ID: ${HARNESS_TENANT_ID:?set HARNESS_TENANT_ID}
+    HARNESS_RULES: ${HARNESS_RULES:?set HARNESS_RULES}
+    HARNESS_CODE_KEY: ${HARNESS_CODE_KEY:?set HARNESS_CODE_KEY}
+    HARNESS_API_KEY: ${HARNESS_API_KEY:?set HARNESS_API_KEY}
+    HARNESS_RECORD_URL: ${HARNESS_RECORD_URL:?set HARNESS_RECORD_URL}
+    HARNESS_MAILBOX_URL: ${HARNESS_MAILBOX_URL:?set HARNESS_MAILBOX_URL}
+    HARNESS_RECIPIENT_ALLOWLIST: ${HARNESS_RECIPIENT_ALLOWLIST:-}       # empty means nobody is mailed
+    BOOKING_MODE: ${BOOKING_MODE:-dry_run}                              # 'real' is a decision, not a default
+    RECORD_API_KEY: ${RECORD_API_KEY:-}
+    MAILBOX_API_KEY: ${MAILBOX_API_KEY:-}
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: harness
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d harness"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  init:
+    <<: *harness
+    command: ["python", "-m", "harness.admin", "init"]
+    environment:
+      <<: *env
+      HARNESS_ADMIN_DSN: ${HARNESS_ADMIN_DSN:-host=db user=postgres password=${POSTGRES_PASSWORD} dbname=harness}
+      HARNESS_APP_PASSWORD: ${HARNESS_APP_PASSWORD:?set HARNESS_APP_PASSWORD}
+      HARNESS_SEED: ${HARNESS_SEED:-}
+    depends_on:
+      db: { condition: service_healthy }
+    restart: "no"
+
+  engine:
+    <<: *harness
+    ports: ["${BIND_ADDRESS:-0.0.0.0}:${HOST_PORT:-8080}:8080"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  workers:
+    <<: *harness
+    command: ["python", "-m", "harness.workers"]
+    depends_on:
+      init: { condition: service_completed_successfully }
+
+  exporter:
+    <<: *harness
+    command: ["python", "-m", "harness.exporter"]
+    environment:
+      <<: *env
+      HARNESS_EXPORT_CURSOR: /state/export-cursor
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+    volumes: [exportstate:/state]
+    depends_on:
+      init: { condition: service_completed_successfully }
+
+  # Only with COMPOSE_PROFILES=demo: the mock system of record, for showing the stack on a server
+  # before a real backend exists. Point HARNESS_RECORD_URL and HARNESS_MAILBOX_URL at it.
+  record:
+    <<: *harness
+    profiles: [demo]
+    command: ["uvicorn", "mock.app:app", "--host", "0.0.0.0", "--port", "8081"]
+    environment:
+      MOCK_DATA: ${MOCK_DATA:-examples/sales/records.json}
+
+volumes:
+  pgdata:
+  exportstate:
