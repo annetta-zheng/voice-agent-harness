@@ -1,0 +1,264 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://voice-agent-harness.example/schema/agent.schema.json",
+  "title": "voice-agent-harness rules file",
+  "description": "Everything in this format is interpreted by the v0 engine. A key that the engine does not enforce is not in the format.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "agent", "settings", "identity", "items", "stages", "tools", "heard", "policies"],
+  "properties": {
+    "version": { "type": "string" },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "domain", "description"],
+      "properties": {
+        "name": { "$ref": "#/$defs/ident" },
+        "domain": { "$ref": "#/$defs/ident" },
+        "description": { "type": "string" },
+        "instructions": { "type": "string", "description": "Path of the system prompt, relative to the rules file." }
+      }
+    },
+    "settings": {
+      "description": "Tunable numbers. The engine may move a value inside its bounds and can never move a bound.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/ident" },
+      "additionalProperties": { "$ref": "#/$defs/setting" }
+    },
+    "identity": {
+      "description": "The gate. Nothing about an item is disclosed before the registry passed the subject and a one-time code sent to their contact was confirmed.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subject", "registry", "code"],
+      "properties": {
+        "subject": { "$ref": "#/$defs/ident", "description": "The kind of party on the phone: carrier, patient, guest." },
+        "registry": { "$ref": "#/$defs/python", "description": "f(values, record) -> {result: eligible|ineligible|unavailable, key, name}" },
+        "code": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "digits": { "type": "integer", "minimum": 4, "maximum": 8 },
+            "ttl": { "$ref": "#/$defs/duration" }
+          }
+        }
+      }
+    },
+    "items": {
+      "description": "The thing the caller wants. Items come from the system of record through a read tool; the engine keeps its own copy for holds and negotiations.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "arg", "validate", "pitch", "terms"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/ident" },
+        "arg": { "$ref": "#/$defs/ident", "description": "The tool argument that names an item." },
+        "validate": { "$ref": "#/$defs/python", "description": "f(raw) -> item, or None for a malformed record, which is then withheld." },
+        "visible": { "type": "array", "items": { "$ref": "#/$defs/ident" }, "description": "Attributes the agent may see. The limit is never one of them." },
+        "quantities": { "type": "object", "additionalProperties": { "$ref": "#/$defs/ident" }, "description": "For per-unit amounts: unit -> attribute holding the quantity." },
+        "pitch": { "type": "string", "description": "Spoken when an item is offered. Placeholders: {ref} {price} {starts_at} and visible attributes." },
+        "terms": { "type": "string", "description": "Read back before the commit. Same placeholders." }
+      }
+    },
+    "stages": {
+      "description": "In order. The first stage is before the gate; a call leaves it only when verified.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/ident" },
+      "additionalProperties": { "$ref": "#/$defs/stage" }
+    },
+    "tools": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/ident" },
+      "additionalProperties": { "$ref": "#/$defs/tool" }
+    },
+    "heard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["fields"],
+      "properties": {
+        "low_confidence_below": { "type": "number", "minimum": 0, "maximum": 1 },
+        "max_reasks": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "fields": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z][a-z0-9_]*\\.[a-z][a-z0-9_]*$" },
+          "additionalProperties": { "$ref": "#/$defs/heard_field" }
+        }
+      }
+    },
+    "policies": { "type": "array", "items": { "$ref": "#/$defs/policy" } },
+    "events": {
+      "description": "Repeatable effects, written to the outbox in the transaction that decides them.",
+      "type": "object",
+      "propertyNames": { "$ref": "#/$defs/ident" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["when", "notify"],
+        "properties": {
+          "when": { "$ref": "#/$defs/expr" },
+          "notify": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["effect", "to", "template"],
+            "properties": {
+              "effect": { "$ref": "#/$defs/ident" },
+              "to": { "type": "string", "description": "'subject' for the verified contact, or a literal address." },
+              "template": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "closeout": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "orphan_after": { "$ref": "#/$defs/duration" },
+        "commit_claims": { "type": "array", "items": { "type": "string" }, "description": "Phrases that claim a booking. A transcript that has one with no commit behind it is flagged." }
+      }
+    }
+  },
+  "$defs": {
+    "ident": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+    "expr": { "type": "string", "minLength": 1, "description": "Roots: call, subject, args, result, settings, env, tool." },
+    "duration": { "type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$" },
+    "ref_or_int": { "oneOf": [ { "type": "integer", "minimum": 0 }, { "type": "string", "pattern": "^settings\\.[a-z][a-z0-9_]*$" } ] },
+    "setting": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["default", "min", "max"],
+      "properties": { "default": { "type": "number" }, "min": { "type": "number" }, "max": { "type": "number" } }
+    },
+    "python": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python"],
+      "properties": {
+        "python": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.]*:[A-Za-z_][A-Za-z0-9_]*$" },
+        "timeout_ms": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "http": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["http"],
+      "properties": {
+        "http": { "type": "string", "pattern": "^(GET|POST|PUT|PATCH|DELETE) /" },
+        "auth": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]*$", "description": "Name of the environment variable holding the bearer token." },
+        "timeout_ms": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "builtin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["builtin"],
+      "properties": {
+        "builtin": { "enum": ["identity.verify", "identity.send_code", "identity.check_code", "rounds.evaluate", "handoff.enqueue", "handoff.callback", "state.get"] }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tools"],
+      "properties": {
+        "instructions": { "type": "string" },
+        "tools": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ident" } },
+        "exit_when": { "$ref": "#/$defs/expr" },
+        "next": { "$ref": "#/$defs/ident" }
+      }
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["description", "handler", "effect"],
+      "properties": {
+        "description": { "type": "string" },
+        "input": { "type": "object", "description": "JSON Schema of the arguments." },
+        "handler": { "oneOf": [ { "$ref": "#/$defs/builtin" }, { "$ref": "#/$defs/http" }, { "$ref": "#/$defs/python" } ] },
+        "effect": { "enum": ["read", "write", "irreversible"], "description": "irreversible: the engine runs the hold and commit path around the handler." },
+        "returns": { "enum": ["items"], "description": "The reply is a list of raw item records." },
+        "visible": { "type": "array", "items": { "type": "string" }, "description": "For a plain read tool: the reply fields the agent may see." },
+        "filler": { "type": "string", "description": "One fixed line the platform says while the tool runs. It never states a result." },
+        "deadline_ms": { "type": "integer", "minimum": 100, "description": "Answer `pending` after this long; the work continues." },
+        "cache_ttl": { "$ref": "#/$defs/duration" },
+        "early_fetch": { "type": "boolean", "description": "Read tools only. Start the read while a confirmed field is being read back." }
+      }
+    },
+    "heard_field": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "require"],
+      "properties": {
+        "kind": { "enum": ["digits", "amount", "email", "datetime", "name"] },
+        "require": { "enum": ["resolved", "confirmed"] },
+        "read_back": { "enum": ["plain", "spelled"] },
+        "store": { "type": "boolean", "description": "false: the value is used and never written, for a one-time code." },
+        "ask": { "type": "string" },
+        "min_length": { "type": "integer" },
+        "max_length": { "type": "integer" },
+        "units": { "type": "array", "items": { "type": "string", "pattern": "^(total|per_[a-z]+)$" } },
+        "plausible": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "min_share_of_standing_offer": { "type": "number", "minimum": 0 },
+            "max_share_of_standing_offer": { "type": "number", "minimum": 0 },
+            "per_unit_below": { "type": "number", "minimum": 0 }
+          }
+        },
+        "part": { "enum": ["date", "datetime"] },
+        "past": { "type": "boolean" },
+        "numeric_order": { "enum": ["mdy", "dmy"] }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "required": ["id"],
+      "minProperties": 2,
+      "maxProperties": 2,
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/ident" },
+        "require": {
+          "type": "object", "additionalProperties": false, "required": ["tools", "when", "reason"],
+          "properties": { "tools": { "$ref": "#/$defs/tool_list" }, "when": { "$ref": "#/$defs/expr" }, "reason": { "$ref": "#/$defs/ident" } }
+        },
+        "deny_when": {
+          "type": "object", "additionalProperties": false, "required": ["tools", "when", "reason"],
+          "properties": { "tools": { "$ref": "#/$defs/tool_list" }, "when": { "$ref": "#/$defs/expr" }, "reason": { "$ref": "#/$defs/ident" } }
+        },
+        "never_disclose": {
+          "type": "object", "additionalProperties": false, "required": ["fields"],
+          "properties": { "fields": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ident" } } }
+        },
+        "attempt_limit": {
+          "type": "object", "additionalProperties": false, "required": ["tool", "max"],
+          "properties": { "tool": { "$ref": "#/$defs/ident" }, "max": { "$ref": "#/$defs/ref_or_int" }, "lockout": { "$ref": "#/$defs/duration" } }
+        },
+        "rate_limit": {
+          "type": "object", "additionalProperties": false, "required": ["tool", "max", "per", "scope"],
+          "properties": { "tool": { "$ref": "#/$defs/ident" }, "max": { "$ref": "#/$defs/ref_or_int" }, "per": { "$ref": "#/$defs/duration" }, "scope": { "enum": ["call", "subject"] } }
+        },
+        "bounded_rounds": {
+          "type": "object", "additionalProperties": false, "required": ["tool", "max_rounds", "strategy"],
+          "properties": { "tool": { "$ref": "#/$defs/ident" }, "max_rounds": { "$ref": "#/$defs/ref_or_int" }, "strategy": { "$ref": "#/$defs/python" } }
+        },
+        "confirm_before": {
+          "type": "object", "additionalProperties": false, "required": ["tool"],
+          "properties": { "tool": { "$ref": "#/$defs/ident" }, "expires": { "$ref": "#/$defs/duration" } }
+        },
+        "commit_guard": {
+          "type": "object", "additionalProperties": false, "required": ["tool", "fresh_read", "dry_run_unless"],
+          "properties": {
+            "tool": { "$ref": "#/$defs/ident" },
+            "fresh_read": { "$ref": "#/$defs/http" },
+            "on_ambiguous": { "enum": ["handoff"] },
+            "dry_run_unless": { "$ref": "#/$defs/expr" },
+            "daily_cap": { "$ref": "#/$defs/ref_or_int" }
+          }
+        }
+      }
+    },
+    "tool_list": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/ident" } }
+  }
+}
