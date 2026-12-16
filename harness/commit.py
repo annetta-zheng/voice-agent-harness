@@ -20,11 +20,12 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from . import handoff, items
+from . import handoff, items, speak
 from .db import psycopg
 from .envelope import envelope
 from .faults import fault
 from .handler import Handler
+from .journal import Journal
 from .ports import RecordError, auth_headers, read_with_retry
 from .rules import seconds
 
@@ -99,7 +100,6 @@ class Precheck(Handler):
 
 
 def _money(amount) -> str:
-    from . import speak
     return speak.money(amount)
 
 
@@ -111,7 +111,6 @@ def _stored(engine, conn, ctx) -> dict | None:
 
 
 def run(engine, ctx) -> dict:
-    from .engine import Journal
     rules, t = engine.rules, engine.tenant_id
     item, neg, price, version = ctx._cache["commit"]
     guard = rules.policy("commit_guard")

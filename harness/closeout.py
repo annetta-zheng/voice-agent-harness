@@ -5,13 +5,13 @@ end was never reported. The outcome is derived from rows, never from what the mo
 from __future__ import annotations
 
 from . import commit, handoff
+from .journal import Journal, is_uuid
 
 
 def close_call(engine, conn, call_id: str, reason: str = "ended", transcript: str | None = None, orphan: bool = False) -> dict:
-    from .engine import Journal, _is_uuid
     t = engine.tenant_id
     call = conn.execute("select * from calls where tenant_id = %s and call_id = %s for update", (t, call_id)).fetchone() \
-        if _is_uuid(call_id) else None
+        if is_uuid(call_id) else None
     if call is None:
         return {"status": "not_found"}
     if call["ended_at"] is not None:

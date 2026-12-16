@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY harness ./harness
 COPY mock ./mock
 COPY chaos ./chaos
+COPY evals ./evals
 COPY db ./db
 COPY schema ./schema
 COPY examples ./examples

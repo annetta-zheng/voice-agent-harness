@@ -31,20 +31,38 @@ def is_number_token(tok: str) -> bool:
     return tok in UNITS or tok in TEENS or tok in TENS or tok in SCALES or tok == "point" or bool(NUMERAL.match(tok))
 
 
+def runs(toks: list[str]) -> list[tuple[int, int]]:
+    """Every run of number tokens, as (start, end). 'and' sits inside a run only the way it is said
+    inside one number: after a scale word and before a part below one hundred ('two thousand and
+    fifty'). 'Between two thousand and twenty two hundred' is two numbers."""
+    out: list[tuple[int, int]] = []
+    start = None
+    i = 0
+    while i <= len(toks):
+        tok = toks[i] if i < len(toks) else ""
+        joins = False
+        if tok == "and" and start is not None and toks[i - 1] in SCALES:
+            j = i + 1
+            while j < len(toks) and is_number_token(toks[j]):
+                j += 1
+            joins = j > i + 1 and not any(t in SCALES or NUMERAL.match(t) for t in toks[i + 1:j])
+        if is_number_token(tok) or joins:
+            start = i if start is None else start
+        elif start is not None:
+            out.append((start, i))
+            start = None
+        i += 1
+    return out
+
+
 def number_run(toks: list[str]) -> list[str]:
-    """The longest run of number tokens ('and' may sit inside it)."""
+    """The longest run of number tokens (the first, when two are as long)."""
     best: list[str] = []
-    cur: list[str] = []
-    for tok in toks + [""]:
-        if is_number_token(tok) or (tok == "and" and cur):
-            cur.append(tok)
-        else:
-            while cur and cur[-1] == "and":
-                cur.pop()
-            if len([t for t in cur if t != "and"]) > len([t for t in best if t != "and"]):
-                best = cur
-            cur = []
-    return [t for t in best if t != "and"]
+    for a, b in runs(toks):
+        cur = [t for t in toks[a:b] if t != "and"]
+        if len(cur) > len(best):
+            best = cur
+    return best
 
 
 def _groups(words: list[str]) -> list[tuple[int, bool]] | None:
@@ -80,8 +98,12 @@ def _small(words: list[str]) -> int | None:
     total = 0
     cur = 0
     seen = False
+    hundreds = 0
     for w in words:
         if w == "hundred":
+            hundreds += 1
+            if hundreds > 1:
+                return None               # 'nineteen hundred hundred' is not a number
             cur = (cur or 1) * 100
             total += cur
             cur = 0

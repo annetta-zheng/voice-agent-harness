@@ -1,6 +1,11 @@
 """Amounts spoken aloud. 'Two fifty' is 250 in total or 2.50 per unit: both readings are kept
 when both are plausible for this item, and the caller is asked. A reading far outside what the
-item could cost is dropped, so a misheard number is a question and never a low offer."""
+item could cost is dropped, so a misheard number is a question and never a low offer.
+
+No reading at all, and so a question, when the words hold more than one number ('twenty one
+fifty, no wait, twenty two fifty'), a number that moves another one ('fifty more'), a quantity in
+place of a number ('a couple grand'), a hedge ('give or take'), a number the caller turned down
+('I can't do nineteen hundred'), another currency, or a unit this item is not sold by."""
 
 from __future__ import annotations
 
@@ -8,8 +13,15 @@ import re
 from decimal import ROUND_HALF_UP, Decimal
 
 from .. import speak
-from .numbers import candidates
+from .numbers import candidates, runs, tokens
 
+VAGUE = re.compile(r"\b(couple|few|several)\b")
+OTHER_CURRENCY = re.compile(r"(\b(euros?|pesos?|pounds?|quid|yen|yuan|rmb|rupees?|cad|canadian|bitcoin)\b|[€£¥₹])")
+OTHER_UNIT = re.compile(r"\b(?:a|an|per|each|every)\s+(kilometers?|kilometres?|km|hour|day|night|week|month|pound|ton|pallet|stop|mile)\b")
+HEDGE = re.compile(r"\b(give or take|or so|or thereabouts|ballpark|somewhere|ish)\b")
+REFUSED = {"not", "cannot", "never", "can't", "won't", "couldn't", "wouldn't", "don't"}   # 'I can't do nineteen hundred'
+MOVES_AFTER = {"more", "extra", "off", "less", "higher", "lower", "up", "down", "on"}     # 'fifty more', 'a thousand off', 'two hundred on top'
+MOVES_BEFORE = {"add", "plus", "minus", "another", "knock", "bump", "raise", "drop"}
 TOTAL_HINT = re.compile(r"\b(total|flat|all[ -]in|all in)\b")
 
 
@@ -18,10 +30,33 @@ def _unit_hint(raw: str, unit: str) -> bool:
     return bool(re.search(rf"(\b(a|an|per|each|every)\s+{noun}\b|/\s*{noun}\b)", raw.lower()))
 
 
+def _one_plain_number(raw: str, units: list[str]) -> bool:
+    """One number, said as an amount of its own, in a currency and a unit this item has."""
+    text = raw.lower()
+    toks = tokens(text)
+    found = runs(toks)
+    if len(found) != 1 or VAGUE.search(text) or OTHER_CURRENCY.search(text) or HEDGE.search(text):
+        return False
+    known = {u.removeprefix("per_") for u in units}
+    if any(m.rstrip("s") not in known and m not in known for m in OTHER_UNIT.findall(text)):
+        return False
+    a, b = found[0]
+    lead = " ".join(toks[max(0, a - 5):a]).replace(" t ", "'t ").replace(" t", "'t") if a else ""
+    if REFUSED & set(lead.split()):
+        return False                      # a number the caller turned down is not the number they asked for
+    after = toks[b] if b < len(toks) else ""
+    before = [t for t in toks[max(0, a - 2):a] if t not in ("a", "an")]
+    if after in MOVES_AFTER and not (after == "on" and (toks[b + 1] if b + 1 < len(toks) else "") != "top"):
+        return False
+    return not (before and before[-1] in MOVES_BEFORE)
+
+
 def read(raw: str, rule: dict, ctx: dict) -> list[dict]:
     """ctx: standing (the offer on the table, or None), quantities ({'per_mile': 452}), money unit."""
-    nums = candidates(raw)
     units = [u for u in rule.get("units", ["total"]) if u != "total"]
+    if not _one_plain_number(raw, units):
+        return []
+    nums = candidates(raw)
     quantities = ctx.get("quantities") or {}
     hinted = [u for u in units if _unit_hint(raw, u)]
     plausible = rule.get("plausible", {})

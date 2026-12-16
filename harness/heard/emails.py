@@ -13,13 +13,34 @@ WORDS = {"at": "@", "dot": ".", "period": ".", "point": ".", "underscore": "_", 
          "hyphen": "-", "minus": "-", "plus": "+"}
 FILLER = {"uh", "um", "it's", "its", "my", "email", "is", "address", "the", "all", "one", "word",
           "lowercase", "that's", "thats"}
+CORRECTION = {"no", "sorry", "wait", "actually", "mean", "instead", "scratch", "and", "or"}
+MAX_WORDS_BEFORE_AT = 3          # 'prairie line dispatch' is a mailbox; a sentence is not
 
 
 def read(raw: str, rule: dict, ctx: dict) -> list[dict]:
     text = raw.strip().lower()
-    if "@" in text and " " not in text:
+    if not text.isascii():
+        return []                         # 'josé' would lose a letter without a sound: ask for the spelling
+    if "@" in text and not re.search(r"\s", text):
         return [{"value": text, "label": speak.email(text)}] if ADDRESS.match(text) else []
     toks = re.findall(r"[a-z0-9@._+\-]+", text)
+    if CORRECTION & set(toks):
+        return []                         # the caller took something back: start again from their spelling
+    # 'j as in juliet': the letter was said, the word after 'as in' only names it.
+    kept: list[str] = []
+    i = 0
+    while i < len(toks):
+        if toks[i] == "as" and toks[i + 1:i + 2] == ["in"] and i + 2 < len(toks):
+            if not kept or len(kept[-1]) != 1:
+                return []
+            i += 3
+            continue
+        kept.append(toks[i])
+        i += 1
+    toks = kept
+    at = toks.index("at") if "at" in toks else len(toks)
+    if len([t for t in toks[:at] if len(t) > 1 and t not in WORDS and t not in FILLER]) > MAX_WORDS_BEFORE_AT:
+        return []
     # 'all one word' and friends are filler only before the '@'; after it every word is the domain.
     digits, words, spoken_number = "", "", False
     for i, tok in enumerate(toks):

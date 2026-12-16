@@ -10,3 +10,78 @@ classifiers = ["License :: Other/Proprietary License", "Private :: Do Not Upload
 pythonpath = ["."]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider"
+
+# Coverage is measured on what ships: the engine and the mock system of record. Lines and branches.
+# The fixtures, the evals and the tests are the instrument, not the subject.
+[tool.coverage.run]
+source = ["harness", "mock"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 90          # `make coverage` fails when lines and branches together drop under this
+show_missing = true
+skip_empty = true
+exclude_also = ["if __name__ == .__main__.:", "raise SystemExit\\(main\\("]
+
+# The design rules of DESIGN.md that an import can break, checked by a tool: `make design`.
+[tool.importlinter]
+root_packages = ["harness", "mock", "chaos", "evals", "examples"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Inside the engine, imports point one way"
+type = "layers"
+containers = ["harness"]
+layers = [
+    "app | workers | exporter | admin | validate",
+    "runtime",
+    "engine",
+    "closeout",
+    "commit",
+    "identity | rounds | state",
+    "items",
+    "handoff",
+    "journal | heard | handler | flights",
+    "speak | rules | ports | envelope | faults",
+    "expr | config | db",
+]
+exhaustive = true
+
+[[tool.importlinter.contracts]]
+name = "The engine knows no example, no mock, no fixture and no eval"
+type = "forbidden"
+source_modules = ["harness"]
+forbidden_modules = ["examples", "mock", "chaos", "evals"]
+
+[[tool.importlinter.contracts]]
+name = "A domain is a rules file and its tools: an example imports no engine internals"
+type = "forbidden"
+source_modules = ["examples"]
+forbidden_modules = ["harness.engine", "harness.commit", "harness.closeout", "harness.db", "harness.journal", "harness.workers", "mock", "chaos", "evals"]
+
+[[tool.importlinter.contracts]]
+name = "The readers of heard input are pure: no database, no network, no engine"
+type = "forbidden"
+source_modules = ["harness.heard", "harness.speak", "harness.expr"]
+forbidden_modules = ["harness.db", "harness.ports", "harness.engine", "harness.commit", "harness.journal", "psycopg", "psycopg_pool", "httpx"]
+
+[[tool.importlinter.contracts]]
+name = "Only db.py and the owner-side setup talk to the database driver"
+type = "forbidden"
+source_modules = ["harness"]
+forbidden_modules = ["psycopg", "psycopg_pool"]
+ignore_imports = ["harness.db -> psycopg", "harness.db -> psycopg_pool", "harness.admin -> psycopg"]
+
+[[tool.importlinter.contracts]]
+name = "Only ports.py talks HTTP to the outside"
+type = "forbidden"
+source_modules = ["harness"]
+forbidden_modules = ["httpx", "requests", "urllib3"]
+ignore_imports = ["harness.ports -> httpx"]
+
+[[tool.importlinter.contracts]]
+name = "The mock system of record knows the engine only by its ports"
+type = "forbidden"
+source_modules = ["mock"]
+forbidden_modules = ["harness.engine", "harness.commit", "harness.closeout", "harness.db", "harness.rules", "harness.items", "harness.identity",
+                     "harness.rounds", "harness.handoff", "harness.heard", "harness.journal", "harness.workers", "harness.runtime", "harness.app"]

@@ -6,12 +6,17 @@ import re
 
 from .. import speak
 
-NAME = re.compile(r"^[a-z][a-z' \-]{0,79}$")
+NAME = re.compile(r"^[^\W\d_](?:[^\W\d_]|[' \-]){0,79}$")       # letters of any script
+LEAD_IN = re.compile(r"^(my name is|my name's|the name is|the name's|name's|it's|it is|this is|i'm|i am)\s+")
+TRAILER = re.compile(r"\s+(calling|speaking|here)$")
+NOT_A_NAME = {"why", "what", "who", "how", "do", "does", "did", "you", "your", "need", "name", "is", "are", "the", "my",
+              "i", "it", "this", "that", "not", "no", "yes", "please", "can", "could", "would", "don't", "same"}
 
 
 def read(raw: str, rule: dict, ctx: dict) -> list[dict]:
     text = re.sub(r"\s+", " ", raw.strip().lower())
-    if not NAME.match(text):
+    text = TRAILER.sub("", LEAD_IN.sub("", text))
+    if not NAME.match(text) or NOT_A_NAME & set(text.split(" ")):
         return []
     value = " ".join(part.capitalize() for part in text.split(" "))
     return [{"value": value, "label": value}]

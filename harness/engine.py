@@ -18,17 +18,17 @@ import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import jsonschema
 
-from . import commit, expr, handoff, heard, identity, items, rounds, state
+from . import closeout, commit, expr, handoff, heard, identity, items, rounds, state
 from .config import Config
 from .db import Database, Jsonb, psycopg
 from .envelope import RESULT, envelope, strip
 from .flights import Flights
 from .handler import Handler
+from .journal import Journal, is_uuid, plain
 from .ports import Mailbox, Record, RecordError
 from .rules import RESERVED_ARGS, Rules, seconds
 
@@ -113,43 +113,14 @@ class Ctx:
                 "env": self.engine.env, "tool": self.tool}
 
 
-class Journal:
-    """Events of one transaction. They get their sequence numbers from the call's own counter,
-    in the same transaction as the change they describe."""
-
-    def __init__(self, engine: "Engine", conn, call_id: str):
-        self.engine, self.conn, self.call_id, self.rows = engine, conn, call_id, []
-
-    def add(self, type_: str, *, item_id=None, tool=None, key=None, result=None, reason=None, duration_ms=None, payload=None):
-        self.rows.append((type_, item_id, tool, key, result, reason, duration_ms, payload or {}))
-
-    def flush(self) -> None:
-        if not self.rows:
-            return
-        tenant = self.engine.tenant_id
-        last = self.conn.execute("update calls set seq = seq + %s where tenant_id = %s and call_id = %s returning seq",
-                                 (len(self.rows), tenant, self.call_id)).fetchone()["seq"]
-        first = last - len(self.rows) + 1
-        for i, (type_, item_id, tool, key, result, reason, duration_ms, payload) in enumerate(self.rows):
-            self.conn.execute(
-                """insert into events (tenant_id, call_id, seq, item_id, type, tool, invocation_key, result, reason, duration_ms, payload)
-                   values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                (tenant, self.call_id, first + i, item_id, type_, tool, key, result, reason, duration_ms,
-                 Jsonb(strip(_plain(payload), self.engine.rules.hidden_fields))))
-        self.rows = []
-
-
-def _plain(value):
-    """JSON-ready: decimals, dates and ids become numbers and strings."""
+def _no_nul(value):
+    if isinstance(value, str):
+        return value.replace("\x00", "")
     if isinstance(value, dict):
-        return {k: _plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value]
-    if isinstance(value, Decimal):
-        return int(value) if value == value.to_integral_value() else float(value)
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    return str(value)
+        return {_no_nul(k): _no_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_no_nul(v) for v in value]
+    return value
 
 
 class Engine:
@@ -196,14 +167,15 @@ class Engine:
                 "next_actions": self.rules.next_actions(row["stage"])}
 
     def end_call(self, call_id: str, transcript: str | None = None, reason: str | None = None) -> dict:
-        from . import closeout
         with self.db.tx() as conn:
-            return closeout.close_call(self, conn, call_id, reason or "ended", transcript)
+            return closeout.close_call(self, conn, call_id, _no_nul(reason) or "ended", _no_nul(transcript))
 
     # -- the gateway ------------------------------------------------------------------------------
     def call_tool(self, call_id: str, tool: str, args: dict | None = None, invocation_id: str | None = None,
                   turn: int | None = None, caller_text: str | None = None, confidence: float | None = None) -> dict:
-        req = Request(str(call_id), tool, dict(args or {}), invocation_id, turn, caller_text, confidence)
+        # PostgreSQL stores no NUL in text. A transcriber never means one, so it is dropped at the door.
+        req = Request(str(call_id), _no_nul(tool), _no_nul(dict(args or {})), _no_nul(invocation_id), turn,
+                      _no_nul(caller_text), confidence)
         for _ in range(CAS_RETRIES):
             try:
                 return self._attempt(req)
@@ -214,7 +186,7 @@ class Engine:
     def _attempt(self, req: Request) -> dict:
         with self.db.tx() as conn:
             call = conn.execute("select * from calls where tenant_id = %s and call_id = %s", (self.tenant_id, req.call_id)).fetchone() \
-                if _is_uuid(req.call_id) else None
+                if is_uuid(req.call_id) else None
             if call is None:
                 return envelope("rejected", "call_not_found")
             settings = {r["key"]: r["value"] for r in conn.execute("select key, value from settings where tenant_id = %s", (self.tenant_id,))}
@@ -535,7 +507,7 @@ class Engine:
         env["stage"] = call["stage"]
         if not env["next_actions"]:
             env["next_actions"] = self.rules.next_actions(call["stage"])
-        env = strip(_plain(env), self.rules.hidden_fields)
+        env = strip(plain(env), self.rules.hidden_fields)
         self._outbox(conn, j, ctx, env)
         if ctx._cache.get("recovered"):          # finished by a worker after a crash: no honest latency to report
             duration, payload = None, {"status": env["status"], "recovered": True}
@@ -593,7 +565,7 @@ class Engine:
         return ctx
 
     def notify(self, conn, j: Journal, ctx: Ctx, env: dict) -> None:
-        self._outbox(conn, j, ctx, strip(_plain(env), self.rules.hidden_fields))
+        self._outbox(conn, j, ctx, strip(plain(env), self.rules.hidden_fields))
 
     # -- what a platform needs to know to drive this agent -------------------------------------------------
     def agent_config(self) -> dict:
@@ -617,15 +589,6 @@ class Engine:
 class _Blank(dict):
     def __missing__(self, key):
         return ""
-
-
-def _is_uuid(text: str) -> bool:
-    import uuid
-    try:
-        uuid.UUID(str(text))
-        return True
-    except ValueError:
-        return False
 
 
 __all__ = ["Engine", "Ctx", "Journal", "Handler", "Conflict", "SAY", "OPERATION_BUDGET"]

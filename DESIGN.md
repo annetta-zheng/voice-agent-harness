@@ -190,6 +190,8 @@ There are two kinds of side effect, and they get opposite treatment.
 | Alarms | Three views that must be empty: `audit_gaps`, `work_gaps`, `stale_holds` | Threshold tuning | "Must be zero" needs no baseline |
 | Test traffic | Every call is `live` or `test`, and a hold is `live` or `dry_run`. Reports split on both | One blended number | A dry-run booking in a conversion rate is a lie |
 | Evaluation | Scripted and adversarial scenarios at the HTTP boundary, the schema checks, the race test, and the chaos run | Scoring the model's wording | The harness is judged on outcomes the database can prove |
+| Input nobody planned for | An out-of-distribution eval: a labeled corpus of caller phrasing with a held-out set, and a seeded random walk over the tool surface with the chaos invariants as oracle | A benchmark with a model in the loop | A fixture proves a failure somebody thought of. The dangerous outcome is a value the caller did not give, taken as true, and that can be counted without a model |
+| Design rules | Import contracts checked by a tool: one-way layers, pure readers, one module for the driver, one for HTTP | Review by eye | A rule a tool checks stays true after the tenth change |
 
 ### Across the layers
 
@@ -455,6 +457,13 @@ empty, the journal has no hole and folds back to the rows, no hidden field appea
 envelope, event or outbox payload, no offer crossed its limit, and the system of record holds at
 most one booking per item.
 
+The fixtures cover failures somebody thought of. `evals/ood` covers the rest (README, "Tests,
+coverage and the two scans"). It scores every reader on phrasing it was not written for, counting
+only a wrong value taken as true as a miss, and it walks the tool surface at random with the same
+invariants as its oracle. Its first runs found a conditional yes read as a yes, a reported yes
+read as the caller's own, and a NUL byte that reached PostgreSQL. All three are fixed and pinned
+by a test, and the misreads that remain are listed in the corpus as open.
+
 ## 12. Compared with a plain ReAct loop
 
 A ReAct loop is the usual way to build an agent: the model reasons, picks a tool, reads the
@@ -567,6 +576,8 @@ calls that follow stages and end in a booking, and nothing else.
 - On the call path: one filler line per tool, the deadline and `pending` pattern, a read cache
   with single flight. Early fetch is a per-tool switch, off by default (section 8).
 - The journal, the KPI and latency views, the three alarm views, and the OpenTelemetry exporter.
+- Checks beyond the fixtures: branch coverage, the out-of-distribution eval, and import
+  contracts for the layering (`make coverage`, `make ood`, `make design`).
 - Deployment: one image. `docker compose up` starts the engine, the workers, the exporter,
   PostgreSQL, the mock system of record and the seed data with no account and no secret.
   `deploy/deploy.sh user@host` puts the same image on any Linux VM that runs Docker, on any
@@ -627,7 +638,8 @@ README.md                  how to run it
 schema/agent.schema.json   the rules file format
 harness/                   the engine
   app.py                     four HTTP endpoints for the voice platform
-  engine.py                  the tool gateway: ledger, stage, policies, heard input, journal
+  engine.py                  the tool gateway: ledger, stage, policies, heard input
+  journal.py                 the one writer of events, below everything that records a decision
   heard/                     readers for digits, amounts, emails, dates, names, yes and no
   identity.py rounds.py items.py commit.py handoff.py closeout.py
   workers.py                 sweeps, reconciliation, outbox, orphaned calls
@@ -638,6 +650,8 @@ db/checks.sql              one accept and one reject case per rule
 db/race.sh                 the race with real concurrent sessions, in SQL alone
 mock/                      a system of record with fault injection, in process and over HTTP
 chaos/                     the failure fixtures and the invariants checked after each
+evals/ood/                 out-of-distribution eval: caller phrasing corpus and tool-surface scan
+tests/                     unit tests, the fixtures as tests, the eval and the design contracts as tests
 examples/sales/            the demo: an inbound sales desk
 examples/clinic/           same engine, no price
 examples/hotel/            same engine, sell side

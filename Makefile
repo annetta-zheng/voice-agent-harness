@@ -2,7 +2,7 @@
 COMPOSE = docker compose
 LAB     = $(COMPOSE) --profile tools run --rm lab
 
-.PHONY: up down logs demo race chaos test checks validate
+.PHONY: up down logs demo race chaos test coverage ood design checks validate
 
 up:        ## the whole stack: engine, workers, exporter, PostgreSQL, mock system of record
 	$(COMPOSE) up --build --detach --wait
@@ -24,6 +24,15 @@ chaos:     ## the failure fixtures, against the stack's PostgreSQL
 
 test:      ## unit tests, rules validation and the fixtures as tests
 	$(LAB) python -m pytest -q
+
+coverage:  ## the same tests with line and branch coverage of harness/ and mock/
+	$(LAB) env COVERAGE_FILE=/tmp/.coverage python -m pytest -q --cov --cov-report=term-missing
+
+ood:       ## out of distribution: what callers say that no reader was written for, and a random walk over the tool surface
+	$(LAB) python -m evals.ood
+
+design:    ## the design rules an import can break: one-way layers, pure readers, one module for the driver, one for HTTP
+	$(LAB) lint-imports --no-cache
 
 checks:    ## the schema's own accept/reject cases, in a transaction that is rolled back
 	$(COMPOSE) exec -T db psql -q -v ON_ERROR_STOP=1 -U postgres -d harness < db/checks.sql

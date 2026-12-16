@@ -31,6 +31,9 @@ make demo      # a scripted call over HTTP
 make race      # eight verified callers say yes to the same load in the same instant
 make chaos     # 35 failure fixtures against the stack's PostgreSQL
 make test      # unit tests, rules validation, and the fixtures as tests
+make coverage  # the same tests with line and branch coverage
+make ood       # out-of-distribution eval: phrasing no reader was written for, and a random walk over the tools
+make design    # the design rules an import can break, checked by import-linter
 make down      # stop and delete the data
 ```
 
@@ -74,6 +77,62 @@ point of the commit path, lost replies, redelivered tool calls, misheard amounts
 caller asking for the hidden limit, a slow backend, another tenant's rows. After every fixture the
 same invariants run: the alarm views are empty, the journal folds back to the rows, no hidden
 field left the engine, and the system of record holds at most one booking per item.
+
+## Tests, coverage and the two scans
+
+Four commands, and each one fails the build on its own terms:
+
+| Command | What it answers | Result on this commit |
+|---|---|---|
+| `make test` | Do the rules hold, in units and as failure fixtures against a real PostgreSQL? | 200 tests pass |
+| `make coverage` | Which lines and branches of `harness/` and `mock/` did those tests never run? | 91% (lines and branches); fails under 90% |
+| `make ood` | What happens with input nobody wrote a rule or a fixture for? | See below |
+| `make design` | Do imports still point one way, and do the pure parts stay pure? | 7 contracts kept |
+
+Coverage counts branches as well as lines. The part that is not covered is mostly the error
+messages of rules-file validation, the rarer refusals in the commit path, a plain read tool that
+no example uses, the workers' endless loop, and the spelling of unusual characters.
+`make coverage` lists it per file.
+
+**Out of distribution (`make ood`, `evals/ood/`).** There is no model in this repository, so the
+eval measures the deterministic side: what the engine does with whatever a caller says and
+whatever a model sends.
+
+- *Heard input.* A labeled corpus of things callers say (`evals/ood/heard.yaml`) is run through
+  the readers. Each case ends one of three ways: the right value, a re-ask, or a value the caller
+  did not give. Only the last one counts as a miss, because the rest of the engine then treats it
+  as true. The corpus has three sets. `in` is what the readers were written for. `ood` is the set
+  that found the misreads; the readers were changed against it, so it is a floor that must not
+  move. `held_out` was written after those changes and nothing is fixed against it, so its rate
+  is the honest estimate for phrasing nobody has seen.
+
+  | Set | Cases | Right | Asked again | Misread | Misread before the eval existed |
+  |---|---|---|---|---|---|
+  | In distribution | 35 | 35 | 0 | 0 | 0 |
+  | Out of distribution | 144 | 95 | 47 | 2 (1.4%) | 47 (32.6%) |
+  | Held out | 71 | 49 | 14 | 8 (11.3%) | 12 (16.9%) |
+
+  The misreads it found were a yes with a condition attached ("yes but change the price to
+  twenty one hundred") taken as a plain yes, a yes reported by somebody else ("the caller confirmed") taken
+  as the caller's own, self-corrections, ranges, amounts relative to the last offer, another
+  currency or unit, and dates moved by a later word. The ten that remain are marked `open` in the
+  corpus with a note each. The eval fails on a misread that is not marked, and on a mark that is
+  no longer needed.
+
+- *Tool surface.* A seeded random walk drives the real engine through calls a model might make:
+  tools out of stage, unknown tools, undeclared and mistyped arguments, strange text, replayed
+  ids, a yes before the read-back, another call's id. After every call the reply must be a
+  well-formed envelope with no hidden field, a replayed id must get its stored reply, and a
+  booking must have a read-back and a yes behind it; after every episode the invariants of the
+  chaos run must hold. Three seeds of 60 calls and 2,400 tool calls each end with no crash and no
+  violation. The first run found a crash: a NUL byte in any caller-supplied string was refused
+  by PostgreSQL and raised out of the engine. The gateway now strips it.
+
+**Design (`make design`).** Seven import-linter contracts in `pyproject.toml`: the engine's
+modules import one way, in layers; the engine knows no example, mock, fixture or eval; an example
+imports no engine internals; the readers of heard input touch no database, network or engine;
+only `db.py` talks to the database driver; only `ports.py` talks HTTP; the mock knows the engine
+only by its ports. Imports inside functions are counted, so a cycle cannot be hidden in one.
 
 ## How a voice platform talks to it
 
@@ -204,6 +263,9 @@ python -m harness.workers &
 python scripts/demo.py
 
 python -m pytest -q          # the fixtures run when both DSNs are set, and are skipped otherwise
+python -m pytest -q --cov --cov-report=term-missing   # with coverage
+python -m evals.ood          # both parts of the out-of-distribution eval; --heard-only needs no database
+lint-imports                 # the design contracts
 python -m chaos.run race     # fixtures whose name contains a word
 psql -v ON_ERROR_STOP=1 -d harness -f db/checks.sql     # 155 accept/reject cases, rolled back
 db/race.sh 8                 # the race in SQL alone, in a scratch database

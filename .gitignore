@@ -5,3 +5,6 @@ __pycache__/
 .env
 deploy/.env
 .export-cursor
+.coverage
+htmlcov/
+.import_linter_cache/

@@ -25,6 +25,11 @@ for _tens, _base in (("twenty", 20), ("thirty", 30)):
             ORDINALS[f"{_tens} {_word}"] = _base + _n
 ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 SLASH = re.compile(r"\b(\d{1,2})[/.](\d{1,2})(?:[/.](\d{2,4}))?\b")
+# Words that make a date a different date, or two: 'not tomorrow', 'friday or saturday', 'any day but friday'.
+TAKEN_BACK = re.compile(r"\b(not|no|but|or|except|instead)\b")
+# Words that move a day: 'a week from friday', 'two weeks from tomorrow'. No reading: the caller is asked for the date.
+MOVED = re.compile(r"\b(from|weeks?|months?|days)\b")
+DAY_OF_MONTH = re.compile(r"\bthe\s+(\d{1,2}|" + "|".join(sorted(ORDINALS, key=len, reverse=True)) + r")\b")
 CLOCK = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?(?=\s|$|,)")
 
 
@@ -50,6 +55,8 @@ def _year(text: str, past: bool, today: date) -> int | None:
 
 def _dates(text: str, rule: dict, today: date) -> list[date]:
     past = bool(rule.get("past"))
+    if TAKEN_BACK.search(text):
+        return []
     if m := ISO.search(text):
         d = _safe_date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         return [d] if d else []
@@ -118,22 +125,30 @@ def _dates(text: str, rule: dict, today: date) -> list[date]:
         if d and year is None and d < today:
             d = _safe_date(today.year + 1, month, day_)
         return [d] if d else []
-    if past:
+    if past or MOVED.search(text):
         return []
+    found: list[list[date]] = []
     if re.search(r"\bday after tomorrow\b", text):
-        return [today + timedelta(days=2)]
-    if re.search(r"\btomorrow\b", text):
-        return [today + timedelta(days=1)]
+        found.append([today + timedelta(days=2)])
+    elif re.search(r"\btomorrow\b", text):
+        found.append([today + timedelta(days=1)])
     if re.search(r"\b(today|tonight|this (morning|afternoon|evening))\b", text):
-        return [today]
+        found.append([today])
     for name, idx in WEEKDAYS.items():
         if re.search(rf"\b{name}\b", text):
             ahead = (idx - today.weekday()) % 7 or 7
             first = today + timedelta(days=ahead)
             if re.search(rf"\bnext\s+{name}\b", text) and ahead < 7:
-                return [first, first + timedelta(days=7)]      # this coming one, or the one after
-            return [first]
-    return []
+                found.append([first, first + timedelta(days=7)])      # this coming one, or the one after
+            else:
+                found.append([first])
+    if len(found) != 1:
+        return []                         # no day, or two of them ('tomorrow, thursday'): ask
+    out = found[0]
+    if m := DAY_OF_MONTH.search(text):    # 'friday the fifteenth' must be a Friday and a fifteenth
+        day_ = int(m.group(1)) if m.group(1).isdigit() else ORDINALS[m.group(1)]
+        out = [d for d in out if d.day == day_]
+    return out
 
 
 def _times(text: str) -> list[time]:
@@ -179,6 +194,8 @@ def read(raw: str, rule: dict, ctx: dict) -> list[dict]:
     now = (ctx.get("now") or datetime.now(ZoneInfo(tz))).astimezone(ZoneInfo(tz))
     text = raw.lower().strip()
     dates = _dates(text, rule, now.date())
+    # A pickup is not in the past and a birth date is not in the future, whatever was heard.
+    dates = [d for d in dates if (d <= now.date() if rule.get("past") else d >= now.date())]
     out = []
     if rule.get("part", "date") == "date":
         for d in dates:

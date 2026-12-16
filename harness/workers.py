@@ -19,6 +19,7 @@ from . import closeout, commit, handoff, items
 from .config import recipient_allowed
 from .envelope import envelope
 from .faults import fault
+from .journal import Journal
 from .ports import DeliveryError, RecordError, auth_headers, read_with_retry
 from .rules import seconds
 
@@ -37,7 +38,6 @@ def _hold_key(conn, engine, hold_id) -> str | None:
 
 
 def sweep_holds(engine, older_than: float | None = None) -> int:
-    from .engine import Journal
     n = 0
     with engine.db.tx() as conn:
         age = float(_settings(conn, engine).get("hold_sweep_after_seconds", 120)) if older_than is None else older_than
@@ -56,7 +56,6 @@ def sweep_holds(engine, older_than: float | None = None) -> int:
 def sweep_invocations(engine, older_than: float = 180.0) -> int:
     """An invocation still in progress after this long belongs to a process that is gone, unless
     its booking is in flight: that one is the reconciler's."""
-    from .engine import Journal
     n = 0
     with engine.db.tx() as conn:
         rows = conn.execute(
@@ -81,7 +80,6 @@ def reconcile(engine, older_than: float = 30.0) -> dict:
     """For each hold that was sent and has no recorded outcome: read the item in the system of
     record. If it carries this hold's key, the booking happened. Anything else stays unknown and
     goes to a person. There is no branch here that sends."""
-    from .engine import Journal
     guard = engine.rules.policy("commit_guard")
     out = {"committed": 0, "unknown": 0, "skipped": 0}
     if not guard:

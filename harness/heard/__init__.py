@@ -4,6 +4,8 @@ matter it reads the value back and waits for the caller's yes."""
 
 from __future__ import annotations
 
+import unicodedata
+
 from . import amounts, dates, digits, emails, names
 from .confirm import affirm
 
@@ -13,7 +15,8 @@ READERS = {"digits": digits, "amount": amounts, "email": emails, "datetime": dat
 def read(kind: str, raw: str, rule: dict, ctx: dict) -> list[dict]:
     if not isinstance(raw, str) or not raw.strip():
         return []
-    return READERS[kind].read(raw, rule, ctx)
+    # Full-width digits and the like are the same characters to a caller; the readers see one form.
+    return READERS[kind].read(unicodedata.normalize("NFKC", raw), rule, ctx)
 
 
 def read_back(kind: str, value: str, rule: dict, ctx: dict) -> str:
