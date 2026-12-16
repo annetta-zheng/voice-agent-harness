@@ -18,6 +18,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
+from string import Formatter
 from zoneinfo import ZoneInfo
 
 import jsonschema
@@ -206,7 +207,7 @@ class Engine:
             if early is None and handler is not None:
                 early = handler.check(conn, ctx)
         if early is not None:
-            return self._write(ctx, lambda j, conn: early)
+            return self._write(ctx, lambda j, conn: handler.refused(conn, j, ctx, early) if handler is not None else early)
         if ctx.tool == self.rules.commit_tool:
             return commit.run(self, ctx)
         if handler.claims_first:
@@ -239,17 +240,37 @@ class Engine:
             return f"id:{req.invocation_id}"
         if req.turn is not None:
             return f"t{req.turn}:{req.tool}:{digest}"
-        if "key" not in req.memo:
-            window = float(settings.get("duplicate_window_seconds", 5))
-            recent = conn.execute(
-                """select invocation_key from tool_invocations
-                    where tenant_id = %s and call_id = %s and invocation_key like %s
-                      and created_at > now() - make_interval(secs => %s)
-                    order by created_at desc limit 1""",
-                (self.tenant_id, req.call_id, f"w%:{req.tool}:{digest}%", window)).fetchone()
-            base = recent["invocation_key"].rstrip("+") if recent else f"w{int(time.time() * 1000)}:{req.tool}:{digest}"
-            req.memo["key"] = base
-        return req.memo["key"]
+        # No id and no turn: the hash inside a short window. The lookup runs again on every attempt, because
+        # a copy of this request may have written its row since the last one. `_one_copy` settles the rest.
+        if not req.memo.get("claimed"):
+            recent = self._recent(conn, req.call_id, f"{req.tool}:{digest}", settings)
+            if recent is not None:
+                req.memo["key"] = recent
+        return req.memo.setdefault("key", f"w{int(time.time() * 1000)}:{req.tool}:{digest}")
+
+    def _recent(self, conn, call_id: str, what: str, settings: dict, but: str | None = None) -> str | None:
+        """The window key a copy of this request (same tool, same arguments) wrote a moment ago, if any."""
+        row = conn.execute(
+            """select invocation_key from tool_invocations
+                where tenant_id = %s and call_id = %s and invocation_key like %s
+                  and created_at > now() - make_interval(secs => %s)
+                  and (%s::text is null or rtrim(invocation_key, '+') <> %s)
+                order by created_at desc limit 1""",
+            (self.tenant_id, call_id, f"w%:{what}%", float(settings.get("duplicate_window_seconds", 5)), but, but)).fetchone()
+        return row["invocation_key"].rstrip("+") if row else None
+
+    def _one_copy(self, conn, ctx: Ctx) -> None:
+        """Two copies of one request with no id and no turn can both look for each other's row before
+        either has written one, and so derive two keys. The write is where that is settled: one copy at
+        a time per call, tool and arguments, and the copy that now finds the other's row steps back.
+        Its next attempt takes that row's key and returns that row's reply."""
+        if ctx.req.invocation_id or ctx.req.turn is not None:
+            return
+        base = ctx.key.rstrip("+")
+        what = base.split(":", 1)[1]
+        conn.execute("select pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{self.tenant_id}:{ctx.call_id}:{what}",))
+        if self._recent(conn, ctx.call_id, what, ctx.settings, but=base) is not None:
+            raise Conflict()
 
     def _ledger(self, conn, call_id: str, key: str) -> dict | None:
         return conn.execute("select status, response from tool_invocations where tenant_id = %s and call_id = %s and invocation_key = %s",
@@ -356,17 +377,30 @@ class Engine:
         return None
 
     def confirm(self, conn, ctx: Ctx, fieldname: str, value: str, said: str, prompt: str, base: dict, arg: str,
-                expires: float | None = None) -> dict | None:
+                expires: float | None = None, revocable: bool = False) -> dict | None:
         """The read-back protocol, for a heard field and for the terms of a commit alike.
-        Returns None when the value is confirmed, else the envelope to send."""
+        Returns None when the value is confirmed, else the envelope to send.
+
+        `revocable` is for a step that cannot be undone: a yes already on record is checked against
+        the words that came with this call, and a no takes it back. The confirmed row stays as
+        evidence of what was said (a hold may rest on it). The withdrawal is a new, rejected value
+        after it, and a value with a later rejection is no longer a yes."""
         last = conn.execute(
-            """select heard_id, value, status, extract(epoch from now() - read_back_at) as age
-                 from heard_values where tenant_id = %s and call_id = %s and field = %s and status in ('read_back', 'confirmed')
-                order by heard_id desc limit 1""", (self.tenant_id, ctx.call_id, fieldname)).fetchone()
+            """select h.heard_id, h.value, h.status, extract(epoch from now() - h.read_back_at) as age
+                 from heard_values h
+                where h.tenant_id = %s and h.call_id = %s and h.field = %s and h.status in ('read_back', 'confirmed')
+                  and not exists (select 1 from heard_values w
+                                   where w.tenant_id = h.tenant_id and w.call_id = h.call_id and w.field = h.field
+                                     and w.value = h.value and w.status = 'rejected' and w.heard_id > h.heard_id)
+                order by h.heard_id desc limit 1""", (self.tenant_id, ctx.call_id, fieldname)).fetchone()
         again = envelope("needs_confirmation", "read_back", say=prompt, data={"field": arg})
         low = ctx.req.confidence is not None and ctx.req.confidence < self.rules.doc["heard"].get("low_confidence_below", 0)
         fresh = last is not None and last["value"] == value and (expires is None or float(last["age"]) <= expires)
         if fresh and last["status"] == "confirmed":
+            if revocable and heard.affirm(ctx.words) is False:        # the newest words win over an older yes
+                ctx.heard_ops.append(("insert", arg, {**base, "raw_text": ctx.words, "status": "rejected", "read_back_text": None}))
+                ctx.extra_events.append(("heard", {"field": fieldname, "kind": base["kind"], "status": "rejected", "why": "withdrawn"}))
+                return envelope("needs_clarification", "not_confirmed", ask="Sorry about that. What should it be?", data={"field": arg})
             ctx.heard_ids[arg] = last["heard_id"]
             return None
         if fresh:
@@ -437,6 +471,7 @@ class Engine:
         return envelope("pending", "in_progress", stage=ctx.call["stage"])
 
     def ledger_insert(self, conn, ctx: Ctx, status: str, response: dict | None = None) -> None:
+        self._one_copy(conn, ctx)
         conn.execute(
             """insert into tool_invocations (tenant_id, call_id, invocation_key, tool, request_hash, status, response, finished_at)
                values (%s, %s, %s, %s, %s, %s, %s, case when %s = 'done' then now() end)""",
@@ -537,7 +572,13 @@ class Engine:
             if not to:
                 continue
             fields = {**{k: v for k, v in env["data"].items() if isinstance(v, (str, int, float))}, "call_id": ctx.call_id}
-            text = notify["template"].format_map(_Blank(fields))
+            missing = sorted({f for _, f, _, _ in Formatter().parse(notify["template"]) if f and f not in fields})
+            if missing:
+                # The rule fired on a reply that does not carry what the notice says. A notice with holes in it
+                # is not sent, and the journal says so: a wrong `when` must not look like a quiet day.
+                j.add("outbox_skipped", tool=ctx.tool, key=ctx.key, payload={"event": name, "effect": notify["effect"], "missing": missing})
+                continue
+            text = notify["template"].format_map(fields)
             business_key = ctx.business_key or f"{ctx.call_id}:{name}"
             added = conn.execute(
                 """insert into outbox (tenant_id, call_id, effect, business_key, payload) values (%s, %s, %s, %s, %s)
@@ -584,11 +625,6 @@ class Engine:
                 "stages": {s: {"instructions": self.rules.text(d.get("instructions")), "tools": d["tools"]} for s, d in doc["stages"].items()},
                 "tools": tools,
                 "envelope": ["status", "reason", "say", "ask", "data", "next_actions", "stage", "quote_version"]}
-
-
-class _Blank(dict):
-    def __missing__(self, key):
-        return ""
 
 
 __all__ = ["Engine", "Ctx", "Journal", "Handler", "Conflict", "SAY", "OPERATION_BUDGET"]

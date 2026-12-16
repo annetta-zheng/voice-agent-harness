@@ -16,6 +16,12 @@ class Handler:
         """Step 2, with the heard values resolved. Return an envelope to refuse."""
         return None
 
+    def refused(self, conn, j, ctx, env: dict) -> dict:
+        """Step 4 of a call that step 2 refused. Inside the one write transaction, with the refusal as
+        decided. A refusal that changes state (a no that takes something back) does it here, so it
+        commits with the journal line that reports it. Returns the envelope to send."""
+        return env
+
     def outside(self, ctx):
         """Step 3. No transaction is open here."""
         return None

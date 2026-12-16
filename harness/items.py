@@ -191,3 +191,35 @@ class PlainRead(Handler):
         if status != 200:
             return envelope("failed", "record_unavailable", say="I'm having trouble reaching our system.")
         return envelope("ok", None, data=body if isinstance(body, dict) else {"result": body})
+
+
+def reopen(conn, j, ctx, neg: dict, item: dict, why: str) -> dict | None:
+    """Take an agreement back. This is the one place `agreed` is left.
+
+    An agreement is provisional until a hold rests on it: until then it is one heard number, and a
+    heard number can be wrong. The caller takes it back by saying no at the read-back of the terms,
+    or by giving a different number. The standing offer is what it was before the agreement, the
+    quote version moves so a yes to the old terms books nothing, and no round is given back: with
+    the rounds used up the negotiation returns to `exhausted`, where the final offer stands.
+
+    Returns the row as it is now, or None when it stays agreed: a hold points at this agreement
+    (holds reference the agreed price and version, released ones included), or it was already
+    taken back. The row lock orders this against the hold step of a commit on another line."""
+    t = ctx.engine.tenant_id
+    conn.execute("select 1 from negotiations where tenant_id = %s and negotiation_id = %s for update", (t, neg["negotiation_id"]))
+    row = conn.execute(
+        """update negotiations n
+              set state = case when (select count(*) from negotiation_rounds r
+                                      where r.tenant_id = n.tenant_id and r.negotiation_id = n.negotiation_id) >= n.max_rounds
+                               then 'exhausted' else 'open' end,
+                  agreed_price = null, quote_version = n.quote_version + 1, call_id = %s, updated_at = now()
+            where n.tenant_id = %s and n.negotiation_id = %s and n.state = 'agreed'
+              and not exists (select 1 from holds h where h.tenant_id = n.tenant_id and h.negotiation_id = n.negotiation_id)
+            returning *""", (ctx.call_id, t, neg["negotiation_id"])).fetchone()
+    if row is None:
+        return None
+    j.add("round", item_id=item["item_id"], tool=ctx.tool, key=ctx.key,
+          payload={"negotiation_id": str(row["negotiation_id"]), "round_no": None, "counter": None, "offer": row["last_offer"],
+                   "decision": "reopen", "state": row["state"], "quote_version": row["quote_version"], "agreed_price": None,
+                   "was": neg["agreed_price"], "why": why})
+    return row

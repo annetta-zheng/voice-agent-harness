@@ -73,6 +73,7 @@ class Precheck(Handler):
             if str(hold["call_id"]) != ctx.call_id:
                 return envelope("rejected", "item_taken", say=TAKEN)
             if hold["state"] == "committed":
+                ctx.business_key = str(hold["hold_id"])       # the same booking: its notice is the one already queued
                 return booked_envelope(ctx.rules, item, hold["price"], hold["quote_version"], hold["external_ref"], ctx.call["mode"] == "dry_run")
             if hold["state"] == "unknown":
                 return envelope("handoff", "commit_unconfirmed", say=UNCONFIRMED)
@@ -89,7 +90,7 @@ class Precheck(Handler):
         base = {"kind": "confirmation", "field": "commit_terms", "raw_text": key, "value": key,
                 "readings": [{"value": key, "label": terms}], "confidence": ctx.req.confidence}
         verdict = ctx.engine.confirm(conn, ctx, "commit_terms", key, terms, f"To confirm: {terms}. Shall I book it?", base,
-                                     "commit_terms", seconds(ctx.rules.policy("confirm_before")["expires"]))
+                                     "commit_terms", seconds(ctx.rules.policy("confirm_before")["expires"]), revocable=True)
         if verdict is None:
             return None
         if verdict["reason"] == "not_confirmed":
@@ -97,6 +98,20 @@ class Precheck(Handler):
         verdict["quote_version"] = version
         verdict["data"] = {"ref": item["external_ref"], "terms": terms, **({"price": price} if price is not None else {})}
         return verdict
+
+    def refused(self, conn, j, ctx, env):
+        """A no to the terms is a no to the number in them. If that number was an agreement nothing
+        rests on yet, it is taken back, so the caller is not held to a price they just refused."""
+        if env["reason"] != "not_confirmed" or "commit" not in ctx._cache:
+            return env
+        item, neg, _, _ = ctx._cache["commit"]
+        if neg is None or neg["state"] != "agreed":
+            return env
+        row = items.reopen(conn, j, ctx, neg, item, "refused_at_read_back")
+        if row is None:
+            return env
+        return {**env, "quote_version": row["quote_version"], "data": {"ref": item["external_ref"], "price": row["last_offer"]},
+                "say": f"No problem, I haven't booked anything. We're back at {_money(row['last_offer'])} on that one."}
 
 
 def _money(amount) -> str:
@@ -150,6 +165,16 @@ def run(engine, ctx) -> dict:
                 j.add("round", item_id=item["item_id"], tool=ctx.tool, key=ctx.key,
                       payload={"negotiation_id": str(neg["negotiation_id"]), "round_no": None, "counter": None, "offer": price,
                                "decision": "accept_standing", "state": "agreed", "quote_version": version, "agreed_price": price})
+        elif neg is not None:
+            # Agreed when step 2 read it. The same subject may have taken it back on another line since
+            # (items.reopen). The lock makes the order definite: either this hold is in before the
+            # agreement can be reopened, or the agreement is gone and the yes was to an old number.
+            still = conn.execute(
+                """select 1 from negotiations where tenant_id = %s and negotiation_id = %s
+                      and state = 'agreed' and agreed_price = %s and quote_version = %s for share""",
+                (t, neg["negotiation_id"], price, version)).fetchone()
+            if still is None:
+                return engine.finish(conn, j, ctx, envelope("rejected", "stale_quote", say="That number has changed. Let me check where we are."))
         try:
             with conn.transaction():
                 hold_id = str(conn.execute(

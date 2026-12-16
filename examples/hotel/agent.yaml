@@ -155,7 +155,7 @@ policies:
 
 events:
   reservation_confirmed:
-    when: "tool == 'commit' && result.status == 'ok'"
+    when: "tool == 'commit' && result.reason in ['booked', 'booked_dry_run']"    # a booking happened; "ok" alone also covers a no at the read-back
     notify: { effect: reservation_confirmation, to: subject, template: "Your reservation is confirmed: {terms}. Reference {booking_ref}." }
 
 closeout:

@@ -8,6 +8,15 @@ decides every number: the model passes the caller's words, and gets back an offe
                                               clamped to the limit by the engine and again by the table
     last round                                the offer is final; a later, higher counter changes nothing
 
+An agreement is provisional until a hold rests on it, because it is one heard number:
+
+    agreed, the same number again             already agreed; nothing changes
+    agreed, a different number                the agreement is taken back (items.reopen), then judged as above
+    agreed, a no at the read-back of terms    the agreement is taken back; the standing offer is on the table again
+    agreed, and a hold points at it           it stays: a booking was attempted on it
+
+Taking an agreement back moves the quote version and gives back no rounds.
+
 An amount with two plausible readings never reaches this code: it is a question, and uses no round."""
 
 from __future__ import annotations
@@ -38,10 +47,6 @@ class Evaluate(Handler):
         neg = ctx.negotiation(conn)
         if neg is None:
             return envelope("rejected", "unknown_item", say="Let me pull that one up first.")
-        if neg["state"] == "agreed":
-            return envelope("rejected", "already_agreed", quote_version=neg["quote_version"],
-                            data={"agreed_price": neg["agreed_price"], "ref": item["external_ref"]},
-                            say=f"We already agreed on {speak.money(neg['agreed_price'])} for that one. Shall I book it?")
         return None
 
     def apply(self, conn, j, ctx, out):
@@ -54,6 +59,17 @@ class Evaluate(Handler):
         direction, ours, limit = neg["direction"], neg["last_offer"], neg["limit_price"]
         ref = item["external_ref"]
         ctx.item_row = item
+
+        if neg["state"] == "agreed":
+            # The same number again changes nothing. A different number is a correction: the agreement
+            # is taken back and the number is judged like any other. Decided here, under the row lock,
+            # and not in step 2, so two lines of one subject cannot both act on the agreement.
+            reopened = items.reopen(conn, j, ctx, neg, item, "corrected") if counter != neg["agreed_price"] else None
+            if reopened is None:
+                return envelope("rejected", "already_agreed", quote_version=neg["quote_version"],
+                                data={"agreed_price": neg["agreed_price"], "ref": ref},
+                                say=f"We already agreed on {speak.money(neg['agreed_price'])} for that one. Shall I book it?")
+            neg, ours = reopened, reopened["last_offer"]
 
         def record(decision, round_no=None, **changes):
             sets = ", ".join(f"{k} = %s" for k in changes)

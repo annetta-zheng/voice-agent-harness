@@ -79,6 +79,13 @@ conversation. It is state that belongs to one subject and one item:
   caller. It uses no round and agrees nothing.
 - Every offer carries a quote version. A booking must reference the agreed price and that
   version, so a yes to an old number books nothing.
+- An agreement is provisional until a hold rests on it, because it is one heard number. The
+  caller takes it back by saying no when the terms are read back, or by giving a different
+  number. The standing offer is on the table again, the quote version moves, and no round is
+  given back. The same number again changes nothing. Once a hold points at an agreement it
+  stays, because a booking was attempted on it. One function makes this transition
+  (`items.reopen`), under the row lock the hold step also takes, so a yes on one line and a no
+  on another have a definite order.
 - A round is judged from state already in the database. Negotiation makes no call to the system
   of record, which keeps each round to one transaction and one model round trip.
 
@@ -139,7 +146,7 @@ Every row below is one decision: what was chosen, what was given up for it, and 
 
 | Decision | Chosen | Given up | Why |
 |---|---|---|---|
-| Idempotency key | The platform's call id when it has one. Otherwise a derived key: turn plus argument hash, valid for a few seconds | With the fallback, a caller who truly repeats the same words inside the window is treated as a retry | A hash with no window swallows a real repeated counter-offer for ever. No key at all lets one retry spend two rounds. The window errs to the safe side |
+| Idempotency key | The platform's call id when it has one. Otherwise a derived key: turn plus argument hash, valid for a few seconds | With the fallback, a caller who truly repeats the same words inside the window is treated as a retry | A hash with no window swallows a real repeated counter-offer for ever. No key at all lets one retry spend two rounds. The window errs to the safe side. Copies that arrive at the same moment are put in order where the receipt is written, so both cannot run |
 | Where receipts live | A ledger table, `tool_invocations`, with the stored envelope | The simplicity of keeping the receipt on the row that changed | A tool can change several rows. One ledger answers "did this run" for all of them |
 | Bad input | Refused inside the envelope with a reason the agent can act on | Failing fast with an error | The agent can fix a wrong argument on the next turn. It cannot fix a 400 |
 
@@ -264,6 +271,10 @@ Rules that follow:
 - **A used value cannot be withdrawn.** Once a round or a hold rests on a heard value, the
   database refuses to mark it rejected or to take its confirmation back. A correction is a new
   value.
+- **The newest words win before the irreversible step.** A yes on record is not a standing
+  permission. Every commit call checks the words that came with it, and a no after an accepted
+  yes books nothing: it is stored as a new, rejected value after the yes, and the terms need a
+  new read-back. A plain retry of the same yes does not.
 
 ## 6. The race for one item
 
@@ -440,6 +451,10 @@ Each has a named fixture, so a regression shows up as a red line and not as a st
 | Low-confidence audio | Re-ask up to the limit, then a person; a mumbled yes books nothing | `heard_low_confidence` |
 | The caller says yes before the terms were read back, or faster than they can be said | Refused; the read-back is said again | `read_back_before_booking` |
 | The caller asks for the limit, or a tool result carries an instruction | The limit was never in context; offers are bounded by a constraint | `injection_and_limit` |
+| The caller says yes, the booking fails before it is sent, and the caller then says no | Nothing is booked; the yes is withdrawn; the terms need a new read-back | `tests/test_review_fixes.py` |
+| A number is misheard and agreed | A no at the read-back, or the corrected number, takes the agreement back; no rounds are given back; an agreement a hold rests on stays | `tests/test_review_fixes.py` |
+| The caller says no at the read-back, or asks to book what is already booked | No confirmation for a booking that did not happen; one confirmation per booking. A notice whose template has nothing to fill it is not sent, and the journal records `outbox_skipped` | `tests/test_review_fixes.py` |
+| Two copies of one request arrive together with no id and no turn | One runs; the other gets its reply or `pending`. One round used, one code sent | `tests/test_review_fixes.py` |
 | The caller hangs up and calls back to reset the rounds | Rounds belong to the subject and item, not the call | `hangup_and_call_back` |
 | An unverified, inactive or blocked caller asks about an item | Refused; nothing disclosed; three wrong codes lock; the journal records each refusal | `gate` |
 | The code cannot be sent | The agent says so. No challenge is left pending as if it had been sent | `code_send_failed` |

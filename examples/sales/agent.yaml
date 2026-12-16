@@ -174,7 +174,7 @@ policies:
 # Effects that are safe to repeat. Written to the outbox in the transaction that decides them.
 events:
   booking_confirmed:
-    when: "tool == 'commit' && result.status == 'ok'"
+    when: "tool == 'commit' && result.reason in ['booked', 'booked_dry_run']"    # a booking happened; "ok" alone also covers a no at the read-back
     notify: { effect: booking_confirmation, to: subject, template: "Confirmed: {terms}. Booking reference {booking_ref}." }
   rep_wanted:
     when: "tool == 'handoff' && result.status == 'ok'"

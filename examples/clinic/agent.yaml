@@ -141,7 +141,7 @@ policies:
 
 events:
   appointment_confirmed:
-    when: "tool == 'commit' && result.status == 'ok'"
+    when: "tool == 'commit' && result.reason in ['booked', 'booked_dry_run']"    # a booking happened; "ok" alone also covers a no at the read-back
     notify: { effect: appointment_confirmation, to: subject, template: "Your appointment is confirmed: {terms}. Reference {booking_ref}." }
   front_desk_wanted:
     when: "tool == 'handoff' && result.status == 'ok'"

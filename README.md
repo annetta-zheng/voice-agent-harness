@@ -84,7 +84,7 @@ Four commands, and each one fails the build on its own terms:
 
 | Command | What it answers | Result on this commit |
 |---|---|---|
-| `make test` | Do the rules hold, in units and as failure fixtures against a real PostgreSQL? | 200 tests pass |
+| `make test` | Do the rules hold, in units and as failure fixtures against a real PostgreSQL? | 215 tests pass |
 | `make coverage` | Which lines and branches of `harness/` and `mock/` did those tests never run? | 91% (lines and branches); fails under 90% |
 | `make ood` | What happens with input nobody wrote a rule or a fixture for? | See below |
 | `make design` | Do imports still point one way, and do the pure parts stay pure? | 7 contracts kept |
