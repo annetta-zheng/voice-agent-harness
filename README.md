@@ -218,4 +218,5 @@ go stale.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+All rights reserved. No license is granted to use, copy, modify or distribute any part of this
+repository without written permission. See [LICENSE](LICENSE).

@@ -3,7 +3,8 @@ name = "voice-agent-harness"
 version = "0.1.0"
 description = "A harness for voice agents that look things up, negotiate and book: the model proposes, a deterministic engine decides, records and reconciles."
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = { text = "Proprietary. All rights reserved." }
+classifiers = ["License :: Other/Proprietary License", "Private :: Do Not Upload"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
