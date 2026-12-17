@@ -13,7 +13,8 @@ An agreement is provisional until a hold rests on it, because it is one heard nu
     agreed, the same number again             already agreed; nothing changes
     agreed, a different number                the agreement is taken back (items.reopen), then judged as above
     agreed, a no at the read-back of terms    the agreement is taken back; the standing offer is on the table again
-    agreed, and a hold points at it           it stays: a booking was attempted on it
+    agreed, and an active hold rests on it    it stays: a booking is held, sent or committed on it
+    agreed, and its hold was released         as if there had been no hold: it can be corrected or taken back
 
 Taking an agreement back moves the quote version and gives back no rounds.
 
@@ -23,9 +24,10 @@ from __future__ import annotations
 
 from decimal import Decimal
 
-from . import items, speak
+from . import items, lifecycle, speak
 from .envelope import envelope
 from .handler import Handler
+from .lifecycle import Deal
 
 
 def find(conn, ctx, item: dict | None) -> dict | None:
@@ -60,7 +62,7 @@ class Evaluate(Handler):
         ref = item["external_ref"]
         ctx.item_row = item
 
-        if neg["state"] == "agreed":
+        if neg["state"] == Deal.AGREED:
             # The same number again changes nothing. A different number is a correction: the agreement
             # is taken back and the number is judged like any other. Decided here, under the row lock,
             # and not in step 2, so two lines of one subject cannot both act on the agreement.
@@ -71,11 +73,8 @@ class Evaluate(Handler):
                                 say=f"We already agreed on {speak.money(neg['agreed_price'])} for that one. Shall I book it?")
             neg, ours = reopened, reopened["last_offer"]
 
-        def record(decision, round_no=None, **changes):
-            sets = ", ".join(f"{k} = %s" for k in changes)
-            row = conn.execute(f"update negotiations set {sets}, last_counter = %s, call_id = %s, quote_version = quote_version + 1, "
-                               "updated_at = now() where tenant_id = %s and negotiation_id = %s returning *",
-                               (*changes.values(), counter, ctx.call_id, t, neg["negotiation_id"])).fetchone()
+        def record(decision, round_no=None, to=None, **changes):
+            row = lifecycle.move_deal(conn, t, neg["negotiation_id"], to, bump=True, last_counter=counter, call_id=ctx.call_id, **changes)
             j.add("round", item_id=item["item_id"], tool=ctx.tool, key=ctx.key,
                   payload={"negotiation_id": str(neg["negotiation_id"]), "round_no": round_no, "counter": counter,
                            "offer": row["last_offer"], "decision": decision, "state": row["state"],
@@ -88,8 +87,8 @@ class Evaluate(Handler):
                             say=f"We can do {speak.money(row['agreed_price'])}. Shall I book it?")
 
         if better_or_equal(direction, counter, ours):
-            return agreed(record("accept", state="agreed", agreed_price=counter))
-        if neg["state"] != "open":           # exhausted: the final offer stands, whatever comes next
+            return agreed(record("accept", to=Deal.AGREED, agreed_price=counter))
+        if neg["state"] != Deal.OPEN:           # exhausted: the final offer stands, whatever comes next
             return envelope("rejected", "final_offer_stands", quote_version=neg["quote_version"],
                             data={"offer": ours, "ref": ref},
                             say=f"{speak.money(ours)} is the best I can do on that one. I can book it at that, or get a rep on the line.")
@@ -103,9 +102,9 @@ class Evaluate(Handler):
             offer = min(max(offer, limit), ours)
         last = round_no >= neg["max_rounds"]
         if better_or_equal(direction, counter, offer):
-            decision, row = "accept", record("accept", round_no, state="agreed", agreed_price=counter)
+            decision, row = "accept", record("accept", round_no, to=Deal.AGREED, agreed_price=counter)
         elif last:
-            decision, row = "final", record("final", round_no, state="exhausted", last_offer=offer)
+            decision, row = "final", record("final", round_no, to=Deal.EXHAUSTED, last_offer=offer)
         else:
             decision, row = "counter", record("counter", round_no, last_offer=offer)
         conn.execute(

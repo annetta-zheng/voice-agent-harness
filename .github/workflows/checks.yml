@@ -1,0 +1,43 @@
+# The same targets a person runs, on every push: the Makefile is the one list of checks.
+# Everything runs in the image against the stack's PostgreSQL, so no test is skipped for lack of a database
+# (and a run that did skip them fails: tests/conftest.py).
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the stack
+        run: make up
+      - name: Rules files
+        run: make validate
+      - name: Import rules
+        run: make design
+      - name: Schema accept and reject cases
+        run: make checks
+      - name: Tests with the coverage gate
+        run: make coverage
+      - name: Failure fixtures
+        run: make chaos
+      - name: Out of distribution eval
+        run: make ood
+      - name: Logs
+        if: failure()
+        run: docker compose logs --no-color --tail 200
+      - name: Stop
+        if: always()
+        run: make down

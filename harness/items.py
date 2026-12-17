@@ -8,10 +8,11 @@ import hashlib
 import json
 from decimal import Decimal
 
-from . import speak
+from . import lifecycle, speak
 from .envelope import envelope
 from .handler import Handler
-from .ports import auth_headers, read_with_retry
+from .lifecycle import Deal
+from .ports import auth_headers, read_with_retry, timed
 from .rules import seconds
 
 BUDGET = 8.0          # seconds for one read, retries included
@@ -71,7 +72,7 @@ def fetch(engine, tool_def: dict, values: dict):
     handler = tool_def["handler"]
     body = {k: v for k, v in values.items() if v not in (None, "")}
     if "python" in handler:
-        return 200, engine.rules.resolve(handler)(body, engine.record)
+        return 200, engine.rules.resolve(handler)(body, timed(engine.record, handler))
     method, path = target(handler["http"])
     return read_with_retry(engine.record, method, path.format_map(_Blank(body)), body if method != "GET" else None,
                            handler.get("timeout_ms", 3000) / 1000, BUDGET, auth_headers(handler))
@@ -141,8 +142,8 @@ class Search(Handler):
         for row in found:
             if row["status"] != "open":
                 continue
-            held = conn.execute("select 1 from holds where tenant_id = %s and item_id = %s and mode = %s "
-                                "and state in ('held', 'committed', 'unknown') limit 1", (t, row["item_id"], ctx.call["mode"])).fetchone()
+            held = conn.execute("select 1 from holds where tenant_id = %s and item_id = %s and mode = %s and state = any(%s) limit 1",
+                                (t, row["item_id"], ctx.call["mode"], list(lifecycle.ACTIVE))).fetchone()
             if not held:
                 open_ones.append(row)
         data = {"read": how, "withheld": withheld}
@@ -161,6 +162,7 @@ class Search(Handler):
                    returning *""",
                 (t, ctx.call["subject_id"], item["item_id"], ctx.call_id, item["direction"], item["limit_price"], max_rounds,
                  item["posted_price"])).fetchone()
+            neg = rebase(conn, j, ctx, neg, item) or neg          # the limit may have moved since this pair last spoke
             price, version = neg["agreed_price"] or neg["last_offer"], neg["quote_version"]
         conn.execute("update calls set first_disclosed_at = coalesce(first_disclosed_at, now()) where tenant_id = %s and call_id = %s",
                      (t, ctx.call_id))
@@ -193,33 +195,87 @@ class PlainRead(Handler):
         return envelope("ok", None, data=body if isinstance(body, dict) else {"result": body})
 
 
-def reopen(conn, j, ctx, neg: dict, item: dict, why: str) -> dict | None:
-    """Take an agreement back. This is the one place `agreed` is left.
+def _lock(conn, t, negotiation_id) -> dict:
+    return conn.execute("select * from negotiations where tenant_id = %s and negotiation_id = %s for update", (t, negotiation_id)).fetchone()
 
-    An agreement is provisional until a hold rests on it: until then it is one heard number, and a
+
+def _bound(conn, t, negotiation_id) -> bool:
+    """Does an active hold rest on this negotiation? A released hold is history and binds nothing."""
+    return conn.execute("select 1 from holds where tenant_id = %s and negotiation_id = %s and state = any(%s) limit 1",
+                        (t, negotiation_id, list(lifecycle.ACTIVE))).fetchone() is not None
+
+
+def _rounds_used(conn, t, negotiation_id) -> int:
+    return conn.execute("select count(*) as n from negotiation_rounds where tenant_id = %s and negotiation_id = %s",
+                        (t, negotiation_id)).fetchone()["n"]
+
+
+def reopen(conn, j, ctx, neg: dict, item: dict, why: str) -> dict | None:
+    """Take an agreement back because the caller said so.
+
+    An agreement is provisional until a booking rests on it: until then it is one heard number, and a
     heard number can be wrong. The caller takes it back by saying no at the read-back of the terms,
     or by giving a different number. The standing offer is what it was before the agreement, the
     quote version moves so a yes to the old terms books nothing, and no round is given back: with
     the rounds used up the negotiation returns to `exhausted`, where the final offer stands.
 
-    Returns the row as it is now, or None when it stays agreed: a hold points at this agreement
-    (holds reference the agreed price and version, released ones included), or it was already
-    taken back. The row lock orders this against the hold step of a commit on another line."""
+    Returns the row as it is now, or None when it stays agreed: an active hold (held, sent or
+    committed) rests on this agreement, or it was already taken back. A hold that was released,
+    because nothing was sent or the system of record refused, binds nothing. The row lock orders
+    this against the hold step of a commit on another line."""
     t = ctx.engine.tenant_id
-    conn.execute("select 1 from negotiations where tenant_id = %s and negotiation_id = %s for update", (t, neg["negotiation_id"]))
-    row = conn.execute(
-        """update negotiations n
-              set state = case when (select count(*) from negotiation_rounds r
-                                      where r.tenant_id = n.tenant_id and r.negotiation_id = n.negotiation_id) >= n.max_rounds
-                               then 'exhausted' else 'open' end,
-                  agreed_price = null, quote_version = n.quote_version + 1, call_id = %s, updated_at = now()
-            where n.tenant_id = %s and n.negotiation_id = %s and n.state = 'agreed'
-              and not exists (select 1 from holds h where h.tenant_id = n.tenant_id and h.negotiation_id = n.negotiation_id)
-            returning *""", (ctx.call_id, t, neg["negotiation_id"])).fetchone()
-    if row is None:
+    now = _lock(conn, t, neg["negotiation_id"])
+    if now["state"] != Deal.AGREED or _bound(conn, t, neg["negotiation_id"]):
         return None
+    to = lifecycle.after_take_back(_rounds_used(conn, t, neg["negotiation_id"]), now["max_rounds"])
+    row = lifecycle.move_deal(conn, t, neg["negotiation_id"], to, frm=(Deal.AGREED,), bump=True, agreed_price=None, call_id=ctx.call_id)
     j.add("round", item_id=item["item_id"], tool=ctx.tool, key=ctx.key,
           payload={"negotiation_id": str(row["negotiation_id"]), "round_no": None, "counter": None, "offer": row["last_offer"],
                    "decision": "reopen", "state": row["state"], "quote_version": row["quote_version"], "agreed_price": None,
-                   "was": neg["agreed_price"], "why": why})
+                   "was": now["agreed_price"], "why": why})
+    return row
+
+
+def inside(direction: str, price, limit) -> bool:
+    """Is this price one the desk may pay or accept? Buying: at or under the ceiling. Selling: at or over the floor."""
+    return price <= limit if direction == "buy" else price >= limit
+
+
+def rebase(conn, j, ctx, neg: dict, item: dict) -> dict | None:
+    """Bring a negotiation in line with the item's limit as the system of record has it now.
+
+    The limit is copied when a pair first speaks, and the system of record may move it afterwards.
+    Without this the pair is stuck: every commit at the old number is refused by the fresh read
+    (`item_changed`), and nothing the caller says can change the number.
+
+        the limit moved, every number still inside it     only the limit changes; nothing the caller heard moves
+        the agreed price is now outside it                the agreement is taken back, as in `reopen`
+        the standing offer is now outside it              it becomes the closest number the desk can still stand
+                                                          behind: the new limit. The quote version moves.
+
+    An active hold leaves everything alone: a booking was attempted on those terms, and the fresh
+    read of the commit is what judges it. Returns the row when it changed, else None."""
+    t, limit = ctx.engine.tenant_id, item.get("limit_price")
+    if limit is None or neg["limit_price"] == limit:
+        return None
+    now = _lock(conn, t, neg["negotiation_id"])
+    if now["limit_price"] == limit or _bound(conn, t, neg["negotiation_id"]):
+        return None
+    direction, on_the_table = now["direction"], now["agreed_price"] or now["last_offer"]
+    agreed_ok = now["agreed_price"] is None or inside(direction, now["agreed_price"], limit)
+    offer_ok = now["last_offer"] is None or inside(direction, now["last_offer"], limit)
+    changes = {"limit_price": limit}
+    if not agreed_ok:
+        changes["agreed_price"] = None
+    if not offer_ok:
+        changes["last_offer"] = limit
+    to = None if agreed_ok else lifecycle.after_take_back(_rounds_used(conn, t, neg["negotiation_id"]), now["max_rounds"])
+    after = (now["agreed_price"] if agreed_ok else None) or changes.get("last_offer", now["last_offer"])
+    if after == on_the_table:          # the number the caller heard still stands: nothing to tell anybody
+        return lifecycle.move_deal(conn, t, neg["negotiation_id"], **changes)
+    row = lifecycle.move_deal(conn, t, neg["negotiation_id"], to, bump=True, call_id=ctx.call_id, **changes)
+    j.add("round", item_id=item["item_id"], tool=ctx.tool, key=ctx.key,
+          payload={"negotiation_id": str(row["negotiation_id"]), "round_no": None, "counter": None, "offer": row["last_offer"],
+                   "decision": "requote", "state": row["state"], "quote_version": row["quote_version"], "agreed_price": row["agreed_price"],
+                   "was": on_the_table, "why": "limit_moved"})
     return row

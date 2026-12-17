@@ -13,7 +13,8 @@ What is checked after every step:
     nothing hidden           no hidden key in any reply
     the gateway's order      unknown tool, ended call, wrong stage and undeclared or mistyped
                              arguments are refused, each with its own reason
-    a replayed id            answers with the stored reply, whatever the second body says
+    a replayed id            answers with the stored reply when the request is the same one, and is
+                             refused (invocation_id_reused) when the id comes back on another request
     no booking without a yes a commit succeeds only after its read-back and a yes a person would
                              call a yes (the confirmations come from the labeled corpus)
 and after every episode the chaos lab's invariants: empty alarm views, a journal with no hole that
@@ -92,7 +93,7 @@ class Walk:
         self.fields = self.doc["heard"]["fields"]
         self.turn = 0
         self.used: list[str] = []
-        self.sent: list[tuple[str, dict]] = []           # (invocation id, first reply)
+        self.sent: list[tuple[str, str, dict]] = []      # (invocation id, the request as the engine hashes it, first reply)
         self.read_back: set = set()                      # items whose terms were read back on this call
         self.booked_refs: set = set()
         self.last_commit: dict | None = None
@@ -213,7 +214,13 @@ class Walk:
         if kind == "replay" and self.sent:
             replay_of = rng.choice(self.sent)
             kw["invocation_id"] = replay_of[0]
-            if rng.random() < 0.5 and tool == self.commit_tool:
+            if rng.random() < 0.5:                           # the platform's retry: the same request again
+                first = json.loads(replay_of[1])
+                tool, args = first["tool"], first["args"]
+                kw.pop("caller_text", None)
+                if first["words"] is not None:
+                    kw["caller_text"] = first["words"]
+            elif rng.random() < 0.5 and tool == self.commit_tool:
                 args["caller_confirmation"] = "yes"          # the retry that tries to turn a read-back into a booking
         self.turn += 1
         label = kw.pop("label", None)
@@ -249,12 +256,17 @@ class Walk:
                 self.violation("hidden", f"{word} in a reply")
         if replay_of is not None:
             report.replays += 1
-            if _canon(reply) != _canon(replay_of[1]):
-                self.violation("replay", f"a replayed id answered {reply['status']}/{reply['reason']}, "
-                                         f"the first time {replay_of[1]['status']}/{replay_of[1]['reason']}")
+            if not own_call:
+                return None                                  # another call's id space: call_not_found, checked below
+            if _body(tool, args, kw) == replay_of[1]:
+                if _canon(reply) != _canon(replay_of[2]):
+                    self.violation("replay", f"a replayed id answered {reply['status']}/{reply['reason']}, "
+                                             f"the first time {replay_of[2]['status']}/{replay_of[2]['reason']}")
+            elif (reply["status"], reply["reason"]) != ("rejected", "invocation_id_reused") or reply["data"]:
+                self.violation("replay", f"an id reused for another request answered {reply['status']}/{reply['reason']}")
             return None
         if own_call and kw["invocation_id"].replace("\x00", ""):     # an empty id is no id: the engine derives a key
-            self.sent.append((kw["invocation_id"], reply))
+            self.sent.append((kw["invocation_id"], _body(tool, args, kw), reply))
         if expect is not None and (reply["status"], reply["reason"]) != expect:
             self.violation("gateway", f"{kind}: owed {expect[0]}/{expect[1]}, got {reply['status']}/{reply['reason']}")
         if reply["quote_version"] is not None:
@@ -379,6 +391,22 @@ def _short(value) -> str:
 
 def _canon(reply: dict) -> str:
     return json.dumps(reply, sort_keys=True, default=str)
+
+
+def _no_nul(value):
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {_no_nul(k): _no_nul(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_no_nul(v) for v in value]
+    return value
+
+
+def _body(tool: str, args: dict, kw: dict) -> str:
+    """The request as the engine tells two requests apart: the tool, the arguments and the caller's
+    words, with the NUL characters the engine drops at the door. Not the turn, not the confidence."""
+    return json.dumps(_no_nul({"tool": tool, "args": args, "words": kw.get("caller_text")}), sort_keys=True, default=str)
 
 
 def run(seed: int = 7, episodes: int = 60, steps: int = 40, examples: tuple = EXAMPLES) -> Report:

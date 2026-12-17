@@ -84,8 +84,8 @@ Four commands, and each one fails the build on its own terms:
 
 | Command | What it answers | Result on this commit |
 |---|---|---|
-| `make test` | Do the rules hold, in units and as failure fixtures against a real PostgreSQL? | 215 tests pass |
-| `make coverage` | Which lines and branches of `harness/` and `mock/` did those tests never run? | 91% (lines and branches); fails under 90% |
+| `make test` | Do the rules hold, in units and as failure fixtures against a real PostgreSQL? | 329 tests pass |
+| `make coverage` | Which lines and branches of `harness/` and `mock/` did those tests never run? | 92% (lines and branches); fails under 90% |
 | `make ood` | What happens with input nobody wrote a rule or a fixture for? | See below |
 | `make design` | Do imports still point one way, and do the pure parts stay pure? | 7 contracts kept |
 
@@ -93,6 +93,18 @@ Coverage counts branches as well as lines. The part that is not covered is mostl
 messages of rules-file validation, the rarer refusals in the commit path, a plain read tool that
 no example uses, the workers' endless loop, and the spelling of unusual characters.
 `make coverage` lists it per file.
+
+A percentage says which lines ran, not whether a test would notice them change. So the limits
+have their own file, `tests/test_boundaries.py`: one test on each side of every line the rules
+draw (the confidence floor, the third code and the fourth, the fifth registry check and the
+sixth, a counter equal to the standing offer, the eighth failed delivery). Each of them was
+checked the hard way: change the one comparison in a copy of the code, and the test has to fail.
+
+Most of these tests need PostgreSQL, and a run without it would skip them and still print a green
+line. It does not: a run that had to skip a database test fails and says how many it skipped.
+`HARNESS_NO_DB=1` is the way to say that was intended. `.github/workflows/checks.yml` runs
+`make up`, then `validate`, `design`, `checks`, `coverage`, `chaos` and `ood`, on every push and
+pull request, so the list of checks is the Makefile and nothing else.
 
 **Out of distribution (`make ood`, `evals/ood/`).** There is no model in this repository, so the
 eval measures the deterministic side: what the engine does with whatever a caller says and
@@ -136,8 +148,9 @@ only by its ports. Imports inside functions are counted, so a cycle cannot be hi
 
 ## How a voice platform talks to it
 
-Four endpoints (`harness/app.py`). The adapter in front of them is per platform and is not part
-of this repository.
+Four calls for the platform, plus the API schema for whoever writes the adapter and `/healthz`
+for whoever watches the process (`harness/app.py`). The adapter in front of them is per platform
+and is not part of this repository.
 
 | Call | When | Answer |
 |---|---|---|
@@ -145,6 +158,15 @@ of this repository.
 | `POST /v1/calls` | A call starts | `call_id`, the first stage, the tools allowed in it |
 | `POST /v1/calls/{id}/tools/{tool}` | The model calls a tool | An envelope, always with HTTP 200 |
 | `POST /v1/calls/{id}/end` | The call ends | The outcome, read from rows and not from what was said |
+| `GET /openapi.json` | When writing the adapter | The API schema. It needs the key like the rest; there is no open docs page |
+
+A tool call answers HTTP 200 with an envelope also when the answer is a refusal or a failure,
+because the model has to be told what happened in words it can say. The other status codes are
+for the adapter and never reach the conversation: 401 without the key, 404 for ending a call that
+does not exist, 409 for a call id that is in use, 422 for a body or an id that is not what the
+schema declares (a call id that is not a UUID, more than 50 arguments, arguments over 16 kB). An
+invocation id that comes back with the same tool and words gets the recorded answer; the same id
+with another tool or other words is refused as `invocation_id_reused`.
 
 The envelope is the only thing the model sees:
 
@@ -173,7 +195,12 @@ examples/<name>/prompts/       what the model is told, per stage
 `python -m harness.validate examples/<name>/agent.yaml` checks a rules file against
 `schema/agent.schema.json` and against itself (every tool, stage and setting it names must exist).
 Everything in the format is enforced by the engine; a key the engine would ignore is not in the
-format, so a typo is an error and not a silent no-op.
+format, so a typo is an error and not a silent no-op. The same check runs when the engine starts,
+and it reads further than the schema: every expression is parsed and may only name what exists
+where it is used (`subject.has_contact` in a policy, not `subjet.has_contact`), and every
+`{python: "module:function"}` target is imported. A `timeout_ms` is honoured where the engine can
+stop waiting (a registry lookup, a tool handler) and refused where it cannot (`items.validate`,
+a strategy), so a number in the file is never decoration.
 
 ## What v0 does, and what it does not
 
@@ -188,14 +215,22 @@ It does:
   then to a person.
 - Bounded negotiation that belongs to the subject and the item, so hanging up does not reset it.
 - The hold and the irreversible commit, sent at most once, with an `unknown` outcome that is
-  reconciled by a read or handed to a person, never retried.
+  reconciled by a read or handed to a person, never retried. The reconciler asks further apart
+  each time it learns nothing, and a manager who has looked at the system of record closes the
+  rest: `python -m harness.workers resolve <hold-id> booked <booking-ref> --by <member-id>`
+  (or `not_booked`).
+- The two state machines (a hold, a negotiation) in one module and again as triggers in the
+  database, so a move the code would allow by mistake still fails at the row. A released hold
+  frees the agreement it was taken on; a held, sent or committed one binds it.
 - Workers: sweeps, reconciliation, an outbox with at-least-once delivery and a dedupe key,
-  close-out of calls nobody ended.
+  close-out of calls nobody ended. A notice that failed eight times is given up on out loud: an
+  event, a review item for a manager, and a row in the `undelivered` view.
 - Latency tools: one filler line per tool, a deadline after which a slow read answers `pending`,
   a read cache with single flight, and early fetch as a per-tool switch that is off by default.
 - Tenants, roles and row-level security in the schema; the engine logs in as an unprivileged role.
-- The journal as the source of traces and metrics (OpenTelemetry), plus KPI, latency and three
-  alarm views in SQL.
+- The journal as the source of traces and metrics (OpenTelemetry), plus KPI, latency and four
+  alarm views in SQL. A tool call that dies inside the engine is journaled as `engine_error` and
+  answered `failed`; it does not look like a refusal.
 
 It does not, yet:
 
@@ -241,6 +276,7 @@ select * from harness.tool_latency_daily;   -- calls, refusals, errors, p50 and 
 select * from harness.audit_gaps;           -- must be empty: a finished tool call without its journal row
 select * from harness.work_gaps;            -- must be empty: an unknown outcome or a handoff with no work item for a person
 select * from harness.stale_holds;          -- must be empty: a hold that should have been settled or released by now
+select * from harness.undelivered;          -- must be empty: a notice the outbox gave up on
 ```
 
 ## Without Docker
@@ -262,12 +298,13 @@ uvicorn harness.app:app --port 8080 &
 python -m harness.workers &
 python scripts/demo.py
 
-python -m pytest -q          # the fixtures run when both DSNs are set, and are skipped otherwise
+python -m pytest -q          # needs both DSNs: a run that had to skip the database tests fails and says so
+HARNESS_NO_DB=1 python -m pytest -q   # only the tests that need no database; the summary still says what was skipped
 python -m pytest -q --cov --cov-report=term-missing   # with coverage
 python -m evals.ood          # both parts of the out-of-distribution eval; --heard-only needs no database
 lint-imports                 # the design contracts
 python -m chaos.run race     # fixtures whose name contains a word
-psql -v ON_ERROR_STOP=1 -d harness -f db/checks.sql     # 155 accept/reject cases, rolled back
+psql -v ON_ERROR_STOP=1 -d harness -f db/checks.sql     # 179 accept/reject cases, rolled back
 db/race.sh 8                 # the race in SQL alone, in a scratch database
 ```
 

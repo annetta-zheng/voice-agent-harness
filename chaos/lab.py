@@ -103,7 +103,7 @@ class Lab:
 
     def workers(self, **ages) -> dict:
         return {"holds": workers.sweep_holds(self.engine, ages.get("holds")),
-                "reconciled": workers.reconcile(self.engine, ages.get("reconcile", 0)),
+                "reconciled": workers.reconcile(self.engine, ages.get("reconcile", 0), ages.get("retry_after", 0)),
                 "invocations": workers.sweep_invocations(self.engine, ages.get("invocations", 0)),
                 "outbox": workers.deliver_outbox(self.engine)}
 

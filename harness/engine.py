@@ -49,6 +49,7 @@ SAY = {
     "record_unavailable": "I'm having trouble reaching our system. I can try again, or have someone call you back.",
     "too_many_reasks": "I'm having trouble hearing that clearly, so let me get a person to help you.",
     "busy": "One moment.",
+    "engine_error": "Something went wrong on my side. Give me a moment and I'll try that again.",
 }
 
 
@@ -171,6 +172,21 @@ class Engine:
         with self.db.tx() as conn:
             return closeout.close_call(self, conn, call_id, _no_nul(reason) or "ended", _no_nul(transcript))
 
+    def failed(self, call_id: str, tool: str, exc: BaseException) -> dict:
+        """An exception escaped a tool call. The caller still hears a sentence, and the call's journal
+        says that something broke, so the close-out reports a system failure instead of a quiet call.
+        Only the kind of error is journaled: its message can carry values and stays in the process log."""
+        if is_uuid(call_id):
+            with self.db.tx() as conn:
+                known = conn.execute("select 1 from calls where tenant_id = %s and call_id = %s for update",
+                                     (self.tenant_id, str(call_id))).fetchone()
+                if known:
+                    j = Journal(self, conn, str(call_id))
+                    j.add("engine_error", tool=tool if tool in self.rules.tools else None, result="error",
+                          reason=type(exc).__name__[:60], payload={"tool": str(tool)[:100]})
+                    j.flush()
+        return envelope("failed", "engine_error", say=SAY["engine_error"])
+
     # -- the gateway ------------------------------------------------------------------------------
     def call_tool(self, call_id: str, tool: str, args: dict | None = None, invocation_id: str | None = None,
                   turn: int | None = None, caller_text: str | None = None, confidence: float | None = None) -> dict:
@@ -193,6 +209,15 @@ class Engine:
             settings = {r["key"]: r["value"] for r in conn.execute("select key, value from settings where tenant_id = %s", (self.tenant_id,))}
             key = self._key(conn, req, settings)
             stored = self._ledger(conn, req.call_id, key)
+            if stored and req.invocation_id and (stored["tool"] != req.tool or bytes(stored["request_hash"]) != req.memo["hash"]):
+                # The platform's id names one request. The same id on another tool or other arguments is a
+                # different request, and must not be answered with the first one's stored reply.
+                j = Journal(self, conn, req.call_id)
+                j.add("invocation_id_reused", tool=req.tool if req.tool in self.rules.tools else None, result="refused",
+                      reason="invocation_id_reused", payload={"invocation_id": req.invocation_id[:200], "first_used_for": stored["tool"]})
+                j.flush()
+                return envelope("rejected", "invocation_id_reused", stage=call["stage"],
+                                next_actions=self.rules.next_actions(call["stage"]))
             while stored and stored["status"] == "done" and stored["response"]["status"] == "pending" and not req.invocation_id:
                 key += "+"                    # a derived key must not pin a caller to `pending` for ever
                 stored = self._ledger(conn, req.call_id, key)
@@ -273,7 +298,7 @@ class Engine:
             raise Conflict()
 
     def _ledger(self, conn, call_id: str, key: str) -> dict | None:
-        return conn.execute("select status, response from tool_invocations where tenant_id = %s and call_id = %s and invocation_key = %s",
+        return conn.execute("select status, response, tool, request_hash from tool_invocations where tenant_id = %s and call_id = %s and invocation_key = %s",
                             (self.tenant_id, call_id, key)).fetchone()
 
     def _handler(self, ctx: Ctx):

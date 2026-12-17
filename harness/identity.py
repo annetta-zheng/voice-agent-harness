@@ -18,7 +18,7 @@ from . import handoff, speak
 from .config import recipient_allowed
 from .envelope import envelope
 from .handler import Handler
-from .ports import DeliveryError, RecordError
+from .ports import DeliveryError, RecordError, timed
 from .rules import seconds
 
 MAX_REGISTRY_CHECKS = 5
@@ -50,9 +50,9 @@ class Verify(Handler):
         return None
 
     def outside(self, ctx):
-        lookup = ctx.rules.resolve(ctx.rules.doc["identity"]["registry"])
+        registry = ctx.rules.doc["identity"]["registry"]
         try:
-            return lookup(dict(ctx.values), ctx.engine.record)
+            return ctx.rules.resolve(registry)(dict(ctx.values), timed(ctx.engine.record, registry))
         except RecordError:
             return {"result": "unavailable"}
 

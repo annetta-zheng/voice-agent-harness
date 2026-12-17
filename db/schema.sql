@@ -312,13 +312,14 @@ create table negotiations (
   last_counter    numeric(12,2),               -- theirs
   agreed_price    numeric(12,2),
   quote_version   integer not null default 0,
-  state           text not null default 'open' check (state in ('open', 'agreed', 'declined', 'exhausted')),
+  state           text not null default 'open' check (state in ('open', 'agreed', 'exhausted')),
   updated_at      timestamptz not null default now(),
   foreign key (tenant_id, subject_id) references subjects (tenant_id, subject_id),
   foreign key (tenant_id, item_id, direction) references items (tenant_id, item_id, direction),
   foreign key (tenant_id, call_id, call_verified) references calls (tenant_id, call_id, verified),
   foreign key (tenant_id, call_id, subject_id) references calls (tenant_id, call_id, subject_id),
   unique (tenant_id, subject_id, item_id),
+  unique (tenant_id, negotiation_id),
   unique (tenant_id, negotiation_id, max_rounds),
   unique (tenant_id, negotiation_id, subject_id, item_id, agreed_price, quote_version),
   -- We never offer or agree past the limit, whatever the model said.
@@ -333,6 +334,26 @@ create table negotiations (
   constraint negotiations_agreed_iff_state check ((state = 'agreed') = (agreed_price is not null))
 );
 
+-- The moves a negotiation may make. harness/lifecycle.py holds the same table for the code, and
+-- a test tries every pair against this trigger, so the two cannot drift apart.
+--   open -> agreed | exhausted      exhausted -> agreed      agreed -> open | exhausted (taken back)
+create function negotiation_moves() returns trigger language plpgsql as $$
+begin
+  if tg_op = 'INSERT' then
+    if new.state <> 'open' then
+      raise exception 'a negotiation starts open, not %', new.state using errcode = 'P0001';
+    end if;
+  elsif new.state <> old.state and not (
+          (old.state = 'open'      and new.state in ('agreed', 'exhausted'))
+       or (old.state = 'exhausted' and new.state = 'agreed')
+       or (old.state = 'agreed'    and new.state in ('open', 'exhausted'))) then
+    raise exception 'a negotiation cannot move from % to %', old.state, new.state using errcode = 'P0001';
+  end if;
+  return new;
+end $$;
+create trigger negotiations_moves before insert or update of state on negotiations
+  for each row execute function negotiation_moves();
+
 create table negotiation_rounds (
   tenant_id       uuid not null,
   negotiation_id  uuid not null,
@@ -344,7 +365,7 @@ create table negotiation_rounds (
   heard_resolved  boolean not null default true check (heard_resolved),
   counter         numeric(12,2) not null check (counter > 0),
   offer           numeric(12,2),
-  decision        text not null check (decision in ('counter', 'accept', 'final', 'decline')),
+  decision        text not null check (decision in ('counter', 'accept', 'final')),
   at              timestamptz not null default now(),
   primary key (tenant_id, negotiation_id, round_no),
   foreign key (tenant_id, negotiation_id, max_rounds) references negotiations (tenant_id, negotiation_id, max_rounds),
@@ -371,6 +392,9 @@ create table holds (
   subject_id          uuid not null,
   mode                text not null,
   negotiation_id      uuid,
+  -- The negotiation this hold binds. A released hold binds nothing: it keeps its own copy of the
+  -- price and version as history, and this column is null, so the foreign key below lets go.
+  bound_negotiation_id uuid generated always as (case when state <> 'released' then negotiation_id end) stored,
   price               numeric(12,2),
   quote_version       integer,
   terms_heard_id      bigint not null,
@@ -378,6 +402,8 @@ create table holds (
   state               text not null default 'held' check (state in ('held', 'committed', 'unknown', 'released')),
   dispatches          smallint not null default 0 check (dispatches in (0, 1)),
   dispatched_at       timestamptz,
+  checks              smallint not null default 0 check (checks >= 0),   -- reads of the system of record that settled nothing
+  next_check_at       timestamptz,                                       -- the reconciler asks again after this
   external_ref        text,
   release_reason      text check (release_reason in
                         ('never_sent', 'caller_withdrew', 'refused_by_record', 'resolved_by_person')),
@@ -387,9 +413,12 @@ create table holds (
   foreign key (tenant_id, call_id, call_verified) references calls (tenant_id, call_id, verified),
   foreign key (tenant_id, call_id, subject_id) references calls (tenant_id, call_id, subject_id),
   foreign key (tenant_id, call_id, mode) references calls (tenant_id, call_id, mode),
+  foreign key (tenant_id, negotiation_id) references negotiations (tenant_id, negotiation_id),
   -- The price on a hold is the price that was agreed, for this subject and item, at this quote
-  -- version; and while the hold exists the negotiation cannot be changed under it.
-  foreign key (tenant_id, negotiation_id, subject_id, item_id, price, quote_version)
+  -- version; and while the hold is held, sent or committed the negotiation cannot be changed
+  -- under it. Once the hold is released the agreement is free again: a caller who never booked,
+  -- or whose booking the system of record refused, is not held to that number for ever.
+  foreign key (tenant_id, bound_negotiation_id, subject_id, item_id, price, quote_version)
     references negotiations (tenant_id, negotiation_id, subject_id, item_id, agreed_price, quote_version),
   -- The terms were read back on this call and the caller's yes is on record.
   foreign key (tenant_id, call_id, terms_heard_id, terms_heard_status)
@@ -417,6 +446,25 @@ create unique index holds_one_active_per_item on holds (tenant_id, item_id, mode
   where state in ('held', 'committed', 'unknown');
 create index holds_sweepable on holds (created_at) where state = 'held' and dispatches = 0;
 create index holds_to_reconcile on holds (dispatched_at) where state in ('held', 'unknown') and dispatches = 1;
+
+-- The moves a hold may make. `released` and `committed` are final; a hold is never revived, a
+-- new one is taken. harness/lifecycle.py holds the same table, and a test compares the two.
+--   held -> committed | unknown | released      unknown -> committed | released
+create function hold_moves() returns trigger language plpgsql as $$
+begin
+  if tg_op = 'INSERT' then
+    if new.state <> 'held' then
+      raise exception 'a hold starts held, not %', new.state using errcode = 'P0001';
+    end if;
+  elsif new.state <> old.state and not (
+          (old.state = 'held'    and new.state in ('committed', 'unknown', 'released'))
+       or (old.state = 'unknown' and new.state in ('committed', 'released'))) then
+    raise exception 'a hold cannot move from % to %', old.state, new.state using errcode = 'P0001';
+  end if;
+  return new;
+end $$;
+create trigger holds_moves before insert or update of state on holds
+  for each row execute function hold_moves();
 
 -- ---------------------------------------------------------------------------------------------
 -- 8. Work for people, and effects that may repeat
@@ -508,6 +556,14 @@ create view stale_holds with (security_invoker = true) as
    where (state = 'held' and dispatches = 0 and created_at < now() - interval '2 minutes')
       or (state = 'held' and dispatches = 1 and dispatched_at < now() - interval '2 minutes');
 
+-- Notices that will not be tried again. Not an alarm (a bad address is not a broken invariant),
+-- but nobody should have to query the outbox to learn that a confirmation never arrived: each
+-- row here also has a work item of kind `review`.
+create view undelivered with (security_invoker = true) as
+  select tenant_id, outbox_id, call_id, effect, business_key, attempts, last_error, created_at
+    from outbox
+   where status = 'dead';
+
 -- Daily numbers, cut by the tenant's own day. Headroom reads the limit, so this view is for managers.
 create view kpi_daily with (security_invoker = true) as
   with committed as (
@@ -577,7 +633,7 @@ grant update (value) on settings to harness_engine;
 -- Manager: reads its tenant; acts only on work items.
 grant select on tenants, members, subjects, items, calls, heard_values, negotiations, negotiation_rounds,
                 holds, work_items, events, outbox, settings,
-                items_visible, audit_gaps, work_gaps, stale_holds, kpi_daily, tool_latency_daily
+                items_visible, audit_gaps, work_gaps, stale_holds, undelivered, kpi_daily, tool_latency_daily
   to ops_manager;
 grant select on tool_invocations to ops_manager;
 grant update (status, owner_member_id, closed_reason, version, updated_at) on work_items to ops_manager, ops_rep;

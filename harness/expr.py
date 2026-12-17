@@ -2,7 +2,8 @@
 
 A small, safe subset. The text is translated to Python syntax, parsed, and walked: only
 comparisons, boolean operators, `in`, literals and dotted names are allowed. Nothing is called
-and nothing is imported. A name that does not exist is null."""
+and nothing is imported. A name that does not exist is null when the expression runs, which is
+why the rules loader checks every name an expression reads (`paths`) before a call can reach it."""
 
 from __future__ import annotations
 
@@ -50,6 +51,27 @@ def compile_expr(text: str) -> ast.Expression:
 def names(text: str) -> set[str]:
     """Root names an expression reads: {'call', 'settings'}."""
     return {n.id for n in ast.walk(compile_expr(text)) if isinstance(n, ast.Name)}
+
+
+def paths(text: str) -> set[tuple[str, ...]]:
+    """Every dotted name an expression reads, root first: {('call', 'verified'), ('tool',)}."""
+    out: set[tuple[str, ...]] = set()
+
+    def walk(node):
+        if isinstance(node, (ast.Attribute, ast.Name)):
+            parts, cur = [], node
+            while isinstance(cur, ast.Attribute):
+                parts.append(cur.attr)
+                cur = cur.value
+            if not isinstance(cur, ast.Name):
+                raise ExprError(f"only a name has parts, in expression {text!r}")
+            out.add((cur.id, *reversed(parts)))
+            return
+        for child in ast.iter_child_nodes(node):
+            walk(child)
+
+    walk(compile_expr(text))
+    return out
 
 
 def _eval(node, ctx):

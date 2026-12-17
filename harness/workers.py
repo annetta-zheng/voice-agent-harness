@@ -2,20 +2,27 @@
 change is a conditional update on the row it concerns.
 
     sweep_holds        a hold that was taken and never sent is released after a short time
-    reconcile          a hold that was sent and not settled: ask the system of record. Never resend
+    reconcile          a hold that was sent and not settled: ask the system of record, further apart
+                       each time it learns nothing. Never resend
     sweep_invocations  a tool call that died half way gets its answer recorded
     deliver_outbox     repeatable effects, at least once, with a key the receiver can dedupe on
     close_orphans      calls whose end was never reported
 
     python -m harness.workers            run all of them in a loop
-    python -m harness.workers --once     one pass"""
+    python -m harness.workers --once     one pass
+
+A person closes what the workers cannot. A manager who has looked at the system of record says
+what became of a booking that is still `unknown`:
+
+    python -m harness.workers resolve <hold-id> booked <booking-ref> --by <member-id>
+    python -m harness.workers resolve <hold-id> not_booked --by <member-id>"""
 
 from __future__ import annotations
 
 import sys
 import time
 
-from . import closeout, commit, handoff, items
+from . import closeout, commit, handoff, items, lifecycle
 from .config import recipient_allowed
 from .envelope import envelope
 from .faults import fault
@@ -76,10 +83,29 @@ def sweep_invocations(engine, older_than: float = 180.0) -> int:
     return n
 
 
-def reconcile(engine, older_than: float = 30.0) -> dict:
+def _tell(engine, conn, j, hold: dict, state: str) -> None:
+    """A hold was settled away from its call. Finish the tool call that took it if that is still
+    open, and if the booking turned out to have happened, send the confirmation the call could not."""
+    key = _hold_key(conn, engine, hold["hold_id"])
+    ctx = engine.ctx_for(conn, str(hold["call_id"]), key) if key else None
+    if ctx is None:
+        return
+    item = conn.execute("select * from items where tenant_id = %s and item_id = %s", (engine.tenant_id, hold["item_id"])).fetchone()
+    ctx.business_key, ctx.item_row = str(hold["hold_id"]), item
+    env = commit.outcome_envelope(engine, conn, str(hold["hold_id"]), item, state)
+    if ctx._cache["ledger_status"] == "in_progress":
+        engine.finish(conn, j, ctx, env)
+    elif state == lifecycle.Hold.COMMITTED and hold["state"] != lifecycle.Hold.COMMITTED:
+        engine.notify(conn, j, ctx, env)          # the confirmation the call could not send
+
+
+def reconcile(engine, older_than: float = 30.0, retry_after: float = 30.0) -> dict:
     """For each hold that was sent and has no recorded outcome: read the item in the system of
     record. If it carries this hold's key, the booking happened. Anything else stays unknown and
-    goes to a person. There is no branch here that sends."""
+    goes to a person. There is no branch here that sends.
+
+    A read that settles nothing pushes the next one out: retry_after, then twice that, up to once
+    an hour (commit.postpone). The hold stays unknown, and on a person's list, the whole time."""
     guard = engine.rules.policy("commit_guard")
     out = {"committed": 0, "unknown": 0, "skipped": 0}
     if not guard:
@@ -87,8 +113,10 @@ def reconcile(engine, older_than: float = 30.0) -> dict:
     with engine.db.tx() as conn:
         holds = conn.execute(
             """select h.hold_id, h.call_id, h.item_id, h.state, i.external_ref from holds h join items i using (tenant_id, item_id)
-                where h.tenant_id = %s and h.state in ('held', 'unknown') and h.dispatches = 1
-                  and h.dispatched_at <= now() - make_interval(secs => %s)""", (engine.tenant_id, older_than)).fetchall()
+                where h.tenant_id = %s and h.state = any(%s) and h.dispatches = 1
+                  and h.dispatched_at <= now() - make_interval(secs => %s)
+                  and (h.next_check_at is null or h.next_check_at <= now())""",
+            (engine.tenant_id, list(lifecycle.UNSETTLED), older_than)).fetchall()
     validate = engine.rules.resolve(engine.rules.doc["items"]["validate"])
     method, path = items.target(guard["fresh_read"]["http"])
     for h in holds:
@@ -97,25 +125,37 @@ def reconcile(engine, older_than: float = 30.0) -> dict:
                                            auth_headers(guard["fresh_read"]))
         except RecordError:
             out["skipped"] += 1          # the record is not answering: this pass learns nothing
+            with engine.db.tx() as conn:
+                commit.postpone(engine, conn, h["hold_id"], retry_after)
             continue
         fresh = validate(body) if status == 200 else None
         ours = fresh is not None and fresh.get("booked_key") == str(h["hold_id"]) and fresh.get("booking_ref")
         with engine.db.tx() as conn:
             j = Journal(engine, conn, str(h["call_id"]))
             state = commit.settle(engine, conn, j, str(h["hold_id"]), "booked" if ours else "unknown", fresh["booking_ref"] if ours else None)
-            key = _hold_key(conn, engine, h["hold_id"])
-            ctx = engine.ctx_for(conn, str(h["call_id"]), key) if key else None
-            if ctx is not None:
-                item = conn.execute("select * from items where tenant_id = %s and item_id = %s", (engine.tenant_id, h["item_id"])).fetchone()
-                ctx.business_key, ctx.item_row = str(h["hold_id"]), item
-                env = commit.outcome_envelope(engine, conn, str(h["hold_id"]), item, state)
-                if ctx._cache["ledger_status"] == "in_progress":
-                    engine.finish(conn, j, ctx, env)
-                elif state == "committed" and h["state"] != "committed":
-                    engine.notify(conn, j, ctx, env)          # the confirmation the call could not send
+            _tell(engine, conn, j, h, state)
+            if state in lifecycle.UNSETTLED:
+                commit.postpone(engine, conn, h["hold_id"], retry_after)
             j.flush()
-        out["committed" if state == "committed" else "unknown"] += 1
+        out["committed" if state == lifecycle.Hold.COMMITTED else "unknown"] += 1
     return out
+
+
+def resolve(engine, hold_id: str, outcome: str, booking_ref: str | None, member_id: str) -> dict:
+    """A manager's answer about an unconfirmed booking, applied in one transaction (commit.resolve).
+    Raises commit.NotResolvable, with nothing changed, when the answer cannot be taken."""
+    with engine.db.tx() as conn:
+        journals = {}
+
+        def j_for(call_id: str) -> Journal:
+            return journals.setdefault(call_id, Journal(engine, conn, call_id))
+        before = conn.execute("select hold_id, call_id, item_id, state from holds where tenant_id = %s and hold_id = %s",
+                              (engine.tenant_id, hold_id)).fetchone() if commit.is_uuid(hold_id) else None
+        hold = commit.resolve(engine, conn, j_for, hold_id, outcome, booking_ref, member_id)
+        j = j_for(str(hold["call_id"]))
+        _tell(engine, conn, j, before, hold["state"])
+        j.flush()
+    return {"hold_id": str(hold["hold_id"]), "state": hold["state"], "booking_ref": hold["external_ref"], "release_reason": hold["release_reason"]}
 
 
 def deliver_outbox(engine, limit: int = 20) -> dict:
@@ -143,8 +183,16 @@ def deliver_outbox(engine, limit: int = 20) -> dict:
                              "and status = 'pending'", (engine.tenant_id, r["outbox_id"]))
                 out["sent"] += 1
             else:
-                conn.execute("update outbox set status = %s, last_error = %s where tenant_id = %s and outbox_id = %s and status = 'pending'",
-                             ("dead" if dead else "pending", error, engine.tenant_id, r["outbox_id"]))
+                changed = conn.execute("update outbox set status = %s, last_error = %s where tenant_id = %s and outbox_id = %s and status = 'pending'",
+                                       ("dead" if dead else "pending", error, engine.tenant_id, r["outbox_id"])).rowcount
+                if dead and changed:
+                    # Given up on. A person hears about it: a confirmation that never arrived is not something to find by query.
+                    j = Journal(engine, conn, str(r["call_id"]))
+                    j.add("notice_undelivered", result="error", reason=error[:60], payload={"effect": r["effect"], "attempts": r["attempts"]})
+                    handoff.open_work(conn, j, str(r["call_id"]), "review",
+                                      f"The notice '{r['effect']}' could not be delivered after {r['attempts']} tries ({error[:120]}). "
+                                      "The caller has not received it.", role="manager", tenant_id=engine.tenant_id)
+                    j.flush()
                 out["dead" if dead else "failed"] += 1
     return out
 
@@ -170,9 +218,30 @@ def run_once(engine) -> dict:
             "outbox": deliver_outbox(engine), "orphans_closed": close_orphans(engine)}
 
 
+def _resolve_command(engine, args: list[str]) -> int:
+    usage = "usage: python -m harness.workers resolve <hold-id> booked <booking-ref> --by <member-id>\n" \
+            "       python -m harness.workers resolve <hold-id> not_booked --by <member-id>"
+    if "--by" not in args or args.index("--by") + 1 >= len(args):
+        print(usage, file=sys.stderr)
+        return 2
+    at = args.index("--by")
+    member, rest = args[at + 1], args[:at] + args[at + 2:]
+    if len(rest) not in (2, 3):
+        print(usage, file=sys.stderr)
+        return 2
+    try:
+        print(resolve(engine, rest[0], rest[1], rest[2] if len(rest) == 3 else None, member))
+    except commit.NotResolvable as exc:
+        print(f"not resolved ({exc.reason}): {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str]) -> int:
     from .runtime import build_engine
     engine = build_engine()
+    if argv[:1] == ["resolve"]:
+        return _resolve_command(engine, argv[1:])
     if "--once" in argv:
         print(run_once(engine))
         return 0
@@ -190,4 +259,4 @@ def main(argv: list[str]) -> int:
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
 
-__all__ = ["sweep_holds", "sweep_invocations", "reconcile", "deliver_outbox", "close_orphans", "run_once", "handoff"]
+__all__ = ["sweep_holds", "sweep_invocations", "reconcile", "resolve", "deliver_outbox", "close_orphans", "run_once", "handoff"]

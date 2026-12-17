@@ -244,7 +244,7 @@
           "properties": { "tool": { "$ref": "#/$defs/ident" }, "max_rounds": { "$ref": "#/$defs/ref_or_int" }, "strategy": { "$ref": "#/$defs/python" } }
         },
         "confirm_before": {
-          "type": "object", "additionalProperties": false, "required": ["tool"],
+          "type": "object", "additionalProperties": false, "required": ["tool", "expires"],
           "properties": { "tool": { "$ref": "#/$defs/ident" }, "expires": { "$ref": "#/$defs/duration" } }
         },
         "commit_guard": {

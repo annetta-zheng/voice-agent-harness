@@ -79,11 +79,12 @@ begin
   update calls set verified_at = now(), verified_challenge_id = ch, verified_challenge_status = 'verified', stage = 'sales', past_gate = true
    where call_id = c;
   if p_price is not null then
-    insert into negotiations (negotiation_id, tenant_id, subject_id, item_id, call_id, direction, limit_price,
-                              last_counter, agreed_price, quote_version, state)
-    select pg_temp.id(p_call || '.neg'), t, pg_temp.id(p_subject), i.item_id, c, i.direction, i.limit_price,
-           p_price, p_price, 1, 'agreed'
+    -- A negotiation is born open and moves to agreed: the schema refuses one that starts anywhere else.
+    insert into negotiations (negotiation_id, tenant_id, subject_id, item_id, call_id, direction, limit_price, last_counter)
+    select pg_temp.id(p_call || '.neg'), t, pg_temp.id(p_subject), i.item_id, c, i.direction, i.limit_price, p_price
       from items i where i.item_id = pg_temp.id(p_item);
+    update negotiations set agreed_price = p_price, quote_version = 1, state = 'agreed'
+     where negotiation_id = pg_temp.id(p_call || '.neg');
   end if;
   insert into heard_values (tenant_id, call_id, kind, field, raw_text, readings, value, status,
                             read_back_text, read_back_at, confirmed_words, confirmed_at)
@@ -178,12 +179,14 @@ select pg_temp.no('invocation: done with no stored response', '23514', $$update 
 select pg_temp.no('invocation: a response that carries the limit', '23514', $$update tool_invocations set status = 'done', response = '{"status": "ok", "data": {"item": {"limit_price": 2300}}}' where invocation_key = 'k1'$$);
 select pg_temp.no('negotiation: for a call that is not verified', '23503', $$insert into negotiations (tenant_id, subject_id, item_id, call_id, direction, limit_price) values (pg_temp.id('t1'), pg_temp.id('s2'), pg_temp.id('i1'), pg_temp.id('c2'), 'buy', 2300)$$);
 select pg_temp.no('negotiation: for a subject other than the call''s', '23503', $$insert into negotiations (tenant_id, subject_id, item_id, call_id, direction, limit_price) values (pg_temp.id('t1'), pg_temp.id('s2'), pg_temp.id('i1'), pg_temp.id('c1'), 'buy', 2300)$$);
+select pg_temp.no('negotiation: born already agreed', 'P0001', $$insert into negotiations (tenant_id, subject_id, item_id, call_id, direction, limit_price, last_counter, agreed_price, state) values (pg_temp.id('t1'), pg_temp.id('s1'), pg_temp.id('i1'), pg_temp.id('c1'), 'buy', 2300, 2100, 2100, 'agreed')$$);
 select pg_temp.ok('negotiation: opens for c1 on i1', $$insert into negotiations (negotiation_id, tenant_id, subject_id, item_id, call_id, direction, limit_price, last_offer) values (pg_temp.id('n1'), pg_temp.id('t1'), pg_temp.id('s1'), pg_temp.id('i1'), pg_temp.id('c1'), 'buy', 2300, 2000)$$);
 select pg_temp.no('negotiation: a second one for the same subject and item', '23505', $$insert into negotiations (tenant_id, subject_id, item_id, call_id, direction, limit_price) values (pg_temp.id('t1'), pg_temp.id('s1'), pg_temp.id('i1'), pg_temp.id('c1'), 'buy', 2300)$$);
 select pg_temp.no('negotiation: our offer past the limit', '23514', $$update negotiations set last_offer = 2400 where negotiation_id = pg_temp.id('n1')$$);
 select pg_temp.no('negotiation: agreeing past the limit', '23514', $$update negotiations set last_counter = 2500, agreed_price = 2500, state = 'agreed' where negotiation_id = pg_temp.id('n1')$$);
 select pg_temp.no('negotiation: agreeing a number nobody proposed', '23514', $$update negotiations set last_counter = 2200, agreed_price = 2100, state = 'agreed' where negotiation_id = pg_temp.id('n1')$$);
 select pg_temp.no('negotiation: agreed state with no price', '23514', $$update negotiations set state = 'agreed' where negotiation_id = pg_temp.id('n1')$$);
+select pg_temp.no('negotiation: a state the schema does not have', 'P0001', $$update negotiations set state = 'declined' where negotiation_id = pg_temp.id('n1')$$);
 select pg_temp.no('round: spent on an ambiguous amount', '23503', $$insert into negotiation_rounds (tenant_id, negotiation_id, round_no, max_rounds, call_id, invocation_key, heard_id, counter, decision) values (pg_temp.id('t1'), pg_temp.id('n1'), 1, 3, pg_temp.id('c1'), 'k1', 9002, 250, 'counter')$$);
 select pg_temp.eq('round: none used by the ambiguous amount', '0', $$select count(*)::text from negotiation_rounds where negotiation_id = pg_temp.id('n1')$$);
 select pg_temp.ok('round 1: on the resolved amount', $$insert into negotiation_rounds (tenant_id, negotiation_id, round_no, max_rounds, call_id, invocation_key, heard_id, counter, offer, decision) values (pg_temp.id('t1'), pg_temp.id('n1'), 1, 3, pg_temp.id('c1'), 'k1', 9003, 2200, 2100, 'counter')$$);
@@ -207,6 +210,8 @@ select pg_temp.no('hold: for a call that is not verified', '23503', $$insert int
 select pg_temp.no('hold: a mode other than the call''s', '23503', $$insert into holds (tenant_id, item_id, item_direction, call_id, subject_id, mode, negotiation_id, price, quote_version, terms_heard_id) values (pg_temp.id('t1'), pg_temp.id('i1'), 'buy', pg_temp.id('c1'), pg_temp.id('s1'), 'live', pg_temp.id('n1'), 2150, 1, 9004)$$);
 select pg_temp.ok('hold h1: c1 takes i1 at the agreed price', $$insert into holds (hold_id, tenant_id, item_id, item_direction, call_id, subject_id, mode, negotiation_id, price, quote_version, terms_heard_id) values (pg_temp.id('h1'), pg_temp.id('t1'), pg_temp.id('i1'), 'buy', pg_temp.id('c1'), pg_temp.id('s1'), 'dry_run', pg_temp.id('n1'), 2150, 1, 9004)$$);
 select pg_temp.no('negotiation: changing the price under a hold', '23503', $$update negotiations set last_counter = 2250, agreed_price = 2250 where negotiation_id = pg_temp.id('n1')$$);
+select pg_temp.no('negotiation: taking the agreement back under a hold', '23503', $$update negotiations set state = 'open', agreed_price = null, quote_version = quote_version + 1 where negotiation_id = pg_temp.id('n1')$$);
+select pg_temp.no('hold: born committed', 'P0001', $$insert into holds (tenant_id, item_id, item_direction, call_id, subject_id, mode, terms_heard_id, state) values (pg_temp.id('t1'), pg_temp.id('i3'), 'none', pg_temp.id('c1'), pg_temp.id('s1'), 'dry_run', 9004, 'committed')$$);
 select pg_temp.no('heard: withdrawing the yes a hold rests on', '23503', $$update heard_values set status = 'rejected' where heard_id = 9004$$);
 select pg_temp.no('call: un-verifying a call that holds an item', '23503', $$update calls set verified_at = null, verified_challenge_id = null, verified_challenge_status = null, first_disclosed_at = null, stage = 'verify', past_gate = false where call_id = pg_temp.id('c1')$$);
 
@@ -214,6 +219,9 @@ select pg_temp.ok('a second caller is verified and has agreed on the same item',
 select pg_temp.no('hold: the second caller on a held item (the race)', '23505', $$insert into holds (tenant_id, item_id, item_direction, call_id, subject_id, mode, negotiation_id, price, quote_version, terms_heard_id) values (pg_temp.id('t1'), pg_temp.id('i1'), 'buy', pg_temp.id('c5'), pg_temp.id('s4'), 'dry_run', pg_temp.id('c5.neg'), 2200, 1, pg_temp.terms('c5'))$$);
 select pg_temp.no('hold: a dry run that dispatched', '23514', $$update holds set dispatches = 1, dispatched_at = now() where hold_id = pg_temp.id('h1')$$);
 select pg_temp.ok('hold h1: dry-run commit', $$update holds set state = 'committed' where hold_id = pg_temp.id('h1')$$);
+select pg_temp.no('hold: a committed hold going back to held', 'P0001', $$update holds set state = 'held' where hold_id = pg_temp.id('h1')$$);
+select pg_temp.no('hold: a committed hold being released', 'P0001', $$update holds set state = 'released', release_reason = 'call_ended' where hold_id = pg_temp.id('h1')$$);
+select pg_temp.no('negotiation: taking the agreement back under a committed hold', '23503', $$update negotiations set state = 'open', agreed_price = null, quote_version = quote_version + 1 where negotiation_id = pg_temp.id('n1')$$);
 select pg_temp.no('hold: still one per item after the commit', '23505', $$insert into holds (tenant_id, item_id, item_direction, call_id, subject_id, mode, negotiation_id, price, quote_version, terms_heard_id) values (pg_temp.id('t1'), pg_temp.id('i1'), 'buy', pg_temp.id('c5'), pg_temp.id('s4'), 'dry_run', pg_temp.id('c5.neg'), 2200, 1, pg_temp.terms('c5'))$$);
 
 -- A live call on i2: the send is recorded before it happens, and only evidence can undo it.
@@ -228,6 +236,10 @@ select pg_temp.ok('hold h2: the send is recorded', $$update holds set dispatches
 select pg_temp.no('hold: a timer releasing a hold that was sent', '23514', $$update holds set state = 'released', release_reason = 'never_sent' where hold_id = pg_temp.id('h2')$$);
 select pg_temp.no('hold: a live commit with no reference from the system of record', '23514', $$update holds set state = 'committed' where hold_id = pg_temp.id('h2')$$);
 select pg_temp.ok('hold h2: no clear reply, so unknown', $$update holds set state = 'unknown' where hold_id = pg_temp.id('h2')$$);
+select pg_temp.no('hold: an unknown hold going back to held', 'P0001', $$update holds set state = 'held' where hold_id = pg_temp.id('h2')$$);
+select pg_temp.no('negotiation: taking the agreement back while the booking is unknown', '23503', $$update negotiations set state = 'open', agreed_price = null, quote_version = quote_version + 1 where negotiation_id = pg_temp.id('c6.neg')$$);
+select pg_temp.no('hold: a negative count of checks', '23514', $$update holds set checks = -1 where hold_id = pg_temp.id('h2')$$);
+select pg_temp.ok('hold h2: the reconciler learned nothing and will ask again later', $$update holds set checks = checks + 1, next_check_at = now() + interval '30 seconds' where hold_id = pg_temp.id('h2')$$);
 select pg_temp.eq('work_gaps: an unknown commit with nobody assigned shows up', '1', $$select count(*)::text from work_gaps where hold_id = pg_temp.id('h2')$$);
 select pg_temp.no('work: claimed with no owner', '23514', $$insert into work_items (tenant_id, call_id, hold_id, kind, status, summary) values (pg_temp.id('t1'), pg_temp.id('c6'), pg_temp.id('h2'), 'unknown_commit', 'claimed', 'check booking')$$);
 select pg_temp.ok('work: the unknown commit goes to a manager', $$insert into work_items (work_id, tenant_id, call_id, hold_id, kind, required_role, summary) values (pg_temp.id('w1'), pg_temp.id('t1'), pg_temp.id('c6'), pg_temp.id('h2'), 'unknown_commit', 'manager', 'Commit sent, no clear reply. Check the system of record.')$$);
@@ -237,12 +249,20 @@ select pg_temp.no('work: an owner from another tenant', '23503', $$update work_i
 select pg_temp.no('work: closed with no reason', '23514', $$update work_items set status = 'closed', owner_member_id = pg_temp.id('mgr') where work_id = pg_temp.id('w1')$$);
 select pg_temp.no('hold: a sweep releasing an unknown commit', '23514', $$update holds set state = 'released', release_reason = 'never_sent' where hold_id = pg_temp.id('h2')$$);
 select pg_temp.ok('hold h2: a person checks the system of record and releases it', $$update holds set state = 'released', release_reason = 'resolved_by_person' where hold_id = pg_temp.id('h2')$$);
+select pg_temp.no('hold: a released hold coming back', 'P0001', $$update holds set state = 'unknown', release_reason = null where hold_id = pg_temp.id('h2')$$);
+select pg_temp.eq('hold: a released hold binds no agreement', 'true', $$select (bound_negotiation_id is null and negotiation_id is not null)::text from holds where hold_id = pg_temp.id('h2')$$);
+select pg_temp.ok('negotiation: taken back once its hold is released', $$update negotiations set state = 'open', agreed_price = null, quote_version = quote_version + 1 where negotiation_id = pg_temp.id('c6.neg')$$);
+select pg_temp.ok('negotiation: agreed again at a new number', $$update negotiations set last_counter = 1580, agreed_price = 1580, quote_version = quote_version + 1, state = 'agreed' where negotiation_id = pg_temp.id('c6.neg')$$);
+select pg_temp.no('negotiation: deleted while a released hold still names it', '23503', $$delete from negotiations where negotiation_id = pg_temp.id('c6.neg')$$);
 select pg_temp.ok('a third caller is ready on i2 (live)', $$select pg_temp.ready_call('c8', 's1', 'i2', 1620, 'live')$$);
 select pg_temp.ok('hold: i2 can be held again after the release', $$insert into holds (hold_id, tenant_id, item_id, item_direction, call_id, subject_id, mode, negotiation_id, price, quote_version, terms_heard_id) values (pg_temp.id('h4'), pg_temp.id('t1'), pg_temp.id('i2'), 'buy', pg_temp.id('c8'), pg_temp.id('s1'), 'live', pg_temp.id('c8.neg'), 1620, 1, pg_temp.terms('c8'))$$);
 select pg_temp.ok('hold h4: sent and confirmed by the system of record', $$update holds set dispatches = 1, dispatched_at = now(), state = 'committed', external_ref = 'B-7781' where hold_id = pg_temp.id('h4')$$);
 select pg_temp.no('hold: released with no reason', '23514', $$update holds set state = 'released' where hold_id = pg_temp.id('h3')$$);
 select pg_temp.ok('hold h3: released, never sent', $$update holds set state = 'released', release_reason = 'never_sent' where hold_id = pg_temp.id('h3')$$);
 select pg_temp.ok('a fourth caller is ready on i2 (dry run)', $$select pg_temp.ready_call('c10', 's3', 'i2', 1640)$$);
+select pg_temp.ok('negotiation: an agreement nobody holds runs out of rounds', $$update negotiations set state = 'exhausted', agreed_price = null, quote_version = quote_version + 1 where negotiation_id = pg_temp.id('c10.neg')$$);
+select pg_temp.no('negotiation: out of rounds and open again', 'P0001', $$update negotiations set state = 'open' where negotiation_id = pg_temp.id('c10.neg')$$);
+select pg_temp.ok('negotiation: the caller takes the final offer after the last round', $$update negotiations set agreed_price = last_counter, quote_version = quote_version + 1, state = 'agreed' where negotiation_id = pg_temp.id('c10.neg')$$);
 
 -- An item with no negotiation (an appointment slot) needs only a verified caller and a yes.
 select pg_temp.ok('a caller is ready on the slot', $$select pg_temp.ready_call('c9', 's2', 'i3', null)$$);
@@ -263,6 +283,10 @@ select pg_temp.no('event: deleting history', 'P0001', $$delete from events where
 select pg_temp.ok('outbox: one confirmation for the commit', $$insert into outbox (tenant_id, call_id, effect, business_key, payload) values (pg_temp.id('t1'), pg_temp.id('c1'), 'send_confirmation', pg_temp.id('h1')::text, '{"template": "commit_confirmed"}')$$);
 select pg_temp.no('outbox: the same confirmation queued twice', '23505', $$insert into outbox (tenant_id, call_id, effect, business_key) values (pg_temp.id('t1'), pg_temp.id('c1'), 'send_confirmation', pg_temp.id('h1')::text)$$);
 select pg_temp.no('outbox: marked sent with no time', '23514', $$update outbox set status = 'sent' where call_id = pg_temp.id('c1')$$);
+select pg_temp.eq('undelivered: empty while the notice is still being tried', '0', $$select count(*)::text from undelivered$$);
+select pg_temp.ok('a second notice is queued', $$insert into outbox (tenant_id, call_id, effect, business_key) values (pg_temp.id('t1'), pg_temp.id('c1'), 'send_summary', 'c1')$$);
+select pg_temp.ok('outbox: given up on after the last try', $$update outbox set status = 'dead', attempts = 8, last_error = 'recipient_not_allowed' where effect = 'send_summary' and call_id = pg_temp.id('c1')$$);
+select pg_temp.eq('undelivered: the dead notice shows up', '1 send_summary', $$select count(*) || ' ' || min(effect) from undelivered$$);
 select pg_temp.no('call: an outcome while still open', '23514', $$update calls set outcome = 'committed' where call_id = pg_temp.id('c1')$$);
 select pg_temp.ok('call c1: closed out as committed', $$update calls set outcome = 'committed', exit_reason = 'committed', stage = 'closed', ended_at = now() where call_id = pg_temp.id('c1')$$);
 select pg_temp.eq('kpi_daily: one commit, headroom (2300-2150)/2300', '1 0.0652', $$select commits || ' ' || avg_headroom from kpi_daily where tenant_id = pg_temp.id('t1') and source = 'test'$$);
@@ -304,6 +328,7 @@ select pg_temp.eq('manager: reads the limit', '2300.00', $$select limit_price::t
 select pg_temp.eq('manager: reads the KPIs, own tenant only', '1', $$select count(distinct tenant_id)::text from kpi_daily$$);
 select pg_temp.eq('manager: sees both levels of work', '2', $$select count(*)::text from work_items$$);
 select pg_temp.no('manager: reading challenges', '42501', $$select * from challenges$$);
+select pg_temp.eq('manager: sees what was never delivered', '1', $$select count(*)::text from undelivered$$);
 select pg_temp.no('manager: editing a hold', '42501', $$update holds set state = 'released'$$);
 reset role;
 

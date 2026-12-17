@@ -1,5 +1,10 @@
 """The rules file: loaded once, checked twice (JSON Schema, then cross-references), and compiled
-into what the engine reads on every tool call. A call is pinned to the version it started with."""
+into what the engine reads on every tool call. A call is pinned to the version it started with.
+
+The cross-references include every name an expression reads and every function the file points
+at. An expression evaluates a missing name as null, so without this check a typo in a policy
+would load and quietly never match; a function that is not there would load and fail on the
+first caller who reached it."""
 
 from __future__ import annotations
 
@@ -14,10 +19,27 @@ from pathlib import Path
 import jsonschema
 import yaml
 
-from . import expr
+from . import config, expr
 
 SCHEMA_PATH = Path(__file__).resolve().parent.parent / "schema" / "agent.schema.json"
 EXPR_ROOTS = {"call", "subject", "args", "result", "settings", "env", "tool"}
+# What the engine hands an expression in each place one can stand. A root that is not handed over
+# reads as null there, so naming it is an error. (engine.py: _checks, _advance, _events, start_call.)
+EXPR_PLACES = {
+    "a policy": {"call", "subject", "args", "settings", "env", "tool"},      # before the tool ran: no result yet
+    "an event": EXPR_ROOTS,
+    "a stage exit": {"call", "settings", "env"},
+    "the commit guard": {"call", "env"},                                     # decided when the call starts
+}
+# The parts of each root. Copies of the calls table, the envelope and config.ENV_VISIBLE; a test
+# compares them with the originals. A subject's attributes belong to the domain and are not listed.
+CALL_FIELDS = frozenset({
+    "call_id", "tenant_id", "channel", "source", "mode", "rules_version", "subject_id", "stage", "past_gate",
+    "registry_result", "registry_checked_at", "verified_at", "verified_challenge_id", "verified_challenge_status",
+    "verified", "first_disclosed_at", "version", "seq", "outcome", "exit_reason", "had_system_failure",
+    "started_at", "ended_at"})
+RESULT_FIELDS = frozenset({"status", "reason", "say", "ask", "data", "next_actions", "stage", "quote_version"})
+ENV_FIELDS = frozenset(config.ENV_VISIBLE)
 ITEM_PLACEHOLDERS = {"ref", "price", "starts_at"}
 RESERVED_ARGS = {"caller_confirmation"}
 SETTINGS_THE_ENGINE_READS = {"duplicate_window_seconds", "read_back_min_seconds", "hold_sweep_after_seconds",
@@ -42,6 +64,33 @@ def placeholders(template: str) -> set[str]:
     return {name for _, name, _, _ in string.Formatter().parse(template) if name}
 
 
+def load_target(name: str):
+    """"package.module:function" -> the function. Raises ValueError with what is wrong."""
+    module, _, attr = name.partition(":")
+    try:
+        found = getattr(importlib.import_module(module), attr)
+    except ImportError as exc:
+        raise ValueError(f"cannot import {module} ({exc})") from None
+    except AttributeError:
+        raise ValueError(f"{module} has no {attr}") from None
+    if not callable(found):
+        raise ValueError(f"{name} is not a function")
+    return found
+
+
+def python_targets(node, where: str = ""):
+    """Every {python: "module:function"} in the file, with where it stands."""
+    if isinstance(node, dict):
+        if isinstance(node.get("python"), str):
+            yield where, node
+        for key, value in node.items():
+            yield from python_targets(value, f"{where}.{key}" if where else str(key))
+    elif isinstance(node, list):
+        for i, value in enumerate(node):
+            label = value.get("id", i) if isinstance(value, dict) else i
+            yield from python_targets(value, f"{where}.{label}")
+
+
 def cross_checks(doc: dict) -> list[str]:
     """What a JSON Schema cannot say: every name that is used must exist, and the gate must hold."""
     out: list[str] = []
@@ -54,14 +103,37 @@ def cross_checks(doc: dict) -> list[str]:
         if isinstance(value, str) and value.split(".", 1)[1] not in settings:
             out.append(f"{where}: unknown setting {value}")
 
-    def check_expr(text, where):
+    def check_expr(text, where, place, of_tools=None):
+        """Every name the expression reads must be one the engine gives it in this place."""
         try:
-            unknown = expr.names(text) - EXPR_ROOTS
+            read = sorted(expr.paths(text))
         except expr.ExprError as exc:
             out.append(f"{where}: {exc}")
             return
-        if unknown:
-            out.append(f"{where}: unknown name {sorted(unknown)} (roots are {sorted(EXPR_ROOTS)})")
+        arguments = {a for t in (tools if of_tools is None else of_tools) if t in tools
+                     for a in tools[t].get("input", {}).get("properties", {})} | RESERVED_ARGS
+        for root, *parts in read:
+            name = ".".join([root, *parts])
+            if root not in EXPR_ROOTS:
+                out.append(f"{where}: unknown name {name} (roots are {sorted(EXPR_ROOTS)})")
+            elif root not in EXPR_PLACES[place]:
+                out.append(f"{where}: {name} is read, but {place} is not given {root} (it has {sorted(EXPR_PLACES[place])})")
+            elif not parts:
+                continue
+            elif root == "tool":
+                out.append(f"{where}: {name}: tool is the tool's name and has no parts")
+            elif root == "call" and place == "the commit guard" and parts != ["source"]:
+                out.append(f"{where}: {name}: the commit guard is decided when a call starts and sees only call.source")
+            elif root == "call" and (parts[0] not in CALL_FIELDS or len(parts) > 1):
+                out.append(f"{where}: unknown name {name} (a call has {sorted(CALL_FIELDS)})")
+            elif root == "settings" and (parts[0] not in settings or len(parts) > 1):
+                out.append(f"{where}: unknown setting {name}")
+            elif root == "env" and (parts[0] not in ENV_FIELDS or len(parts) > 1):
+                out.append(f"{where}: unknown name {name} (env has {sorted(ENV_FIELDS)})")
+            elif root == "result" and parts[0] not in RESULT_FIELDS:
+                out.append(f"{where}: unknown name {name} (a result has {sorted(RESULT_FIELDS)})")
+            elif root == "args" and parts[0] not in arguments:
+                out.append(f"{where}: unknown name {name} (no tool this applies to has that argument)")
 
     for missing in sorted(SETTINGS_THE_ENGINE_READS - settings):
         out.append(f"settings: the engine reads {missing}; declare it with its bounds")
@@ -78,7 +150,7 @@ def cross_checks(doc: dict) -> list[str]:
         if ("next" in stage) != ("exit_when" in stage):
             out.append(f"stages.{name}: exit_when and next come together")
         if "exit_when" in stage:
-            check_expr(stage["exit_when"], f"stages.{name}.exit_when")
+            check_expr(stage["exit_when"], f"stages.{name}.exit_when", "a stage exit")
     if stages[first].get("exit_when", "").replace(" ", "") not in ("call.verified", "call.verified==true"):
         out.append(f"stages.{first}: the first stage is the gate; its exit_when must be `call.verified == true`")
     staged = {t for s in stages.values() for t in s["tools"]}
@@ -97,9 +169,10 @@ def cross_checks(doc: dict) -> list[str]:
         for t in body.get("tools", []) + ([body["tool"]] if "tool" in body else []):
             if t not in tools:
                 out.append(f"{where}: unknown tool {t}")
-        for key in ("when", "dry_run_unless"):
-            if key in body:
-                check_expr(body[key], f"{where}.{key}")
+        if "when" in body:
+            check_expr(body["when"], f"{where}.when", "a policy", body.get("tools"))
+        if "dry_run_unless" in body:
+            check_expr(body["dry_run_unless"], f"{where}.dry_run_unless", "the commit guard")
         for key in ("max", "max_rounds", "daily_cap"):
             if key in body:
                 setting_ref(body[key], f"{where}.{key}")
@@ -160,7 +233,15 @@ def cross_checks(doc: dict) -> list[str]:
             out.append(f"items.quantities: {unit} must be named per_<unit>")
 
     for name, ev in doc.get("events", {}).items():
-        check_expr(ev["when"], f"events.{name}.when")
+        check_expr(ev["when"], f"events.{name}.when", "an event")
+
+    for where, node in python_targets(doc):
+        try:
+            load_target(node["python"])
+        except ValueError as exc:
+            out.append(f"{where}: {exc}")
+        if "timeout_ms" in node and (where == "items.validate" or where.endswith(".strategy")):
+            out.append(f"{where}: timeout_ms is for a function that is handed the record; this one is not")
     return out
 
 
@@ -189,8 +270,7 @@ class Rules:
         """{python: "package.module:function"} -> the function."""
         name = target["python"]
         if name not in self._targets:
-            module, _, attr = name.partition(":")
-            self._targets[name] = getattr(importlib.import_module(module), attr)
+            self._targets[name] = load_target(name)
         return self._targets[name]
 
     def number(self, value, settings: dict) -> float:

@@ -43,7 +43,7 @@ layers = [
     "handoff",
     "journal | heard | handler | flights",
     "speak | rules | ports | envelope | faults",
-    "expr | config | db",
+    "expr | config | db | lifecycle",
 ]
 exhaustive = true
 

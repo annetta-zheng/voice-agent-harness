@@ -7,6 +7,9 @@ import os
 from dataclasses import dataclass, field
 
 
+ENV_VISIBLE = ("BOOKING_MODE", "HARNESS_ENV")     # the only environment a rules file's expressions can read
+
+
 @dataclass(frozen=True)
 class Config:
     dsn: str                              # the engine's own login: a member of harness_engine, no more
@@ -32,7 +35,7 @@ class Config:
             code_key=e["HARNESS_CODE_KEY"].encode(), record_url=e.get("HARNESS_RECORD_URL") or None,
             mailbox_url=e.get("HARNESS_MAILBOX_URL") or None, recipient_allowlist=allow,
             booking_mode=e.get("BOOKING_MODE", "dry_run"), api_key=e.get("HARNESS_API_KEY") or None,
-            env={k: v for k, v in e.items() if k in ("BOOKING_MODE", "HARNESS_ENV")},
+            env={k: v for k, v in e.items() if k in ENV_VISIBLE},
         )
 
 

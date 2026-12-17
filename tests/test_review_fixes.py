@@ -13,7 +13,7 @@ import pytest
 
 from chaos.lab import Lab
 from chaos.run import invariants, live_lab, sales
-from harness import expr, rules as rules_mod, workers
+from harness import expr, faults, rules as rules_mod, workers
 from harness.envelope import envelope
 
 from conftest import needs_db
@@ -27,7 +27,10 @@ def status(reply: dict) -> tuple:
 
 
 def negotiation(lab) -> dict:
-    return lab.rows("select state, agreed_price, last_offer, quote_version from negotiations where tenant_id = {t}")[0]
+    """The negotiation on LOAD. A search discloses every match, so a call may hold others too."""
+    return lab.rows("""select n.state, n.agreed_price, n.last_offer, n.quote_version
+                        from negotiations n join items i on i.tenant_id = n.tenant_id and i.item_id = n.item_id
+                       where n.tenant_id = {t} and i.external_ref = %s""", LOAD)[0]
 
 
 def confirmations(lab) -> list[str]:
@@ -194,6 +197,8 @@ def test_reopening_gives_back_no_rounds(lab):
 
 @needs_db
 def test_an_agreement_a_hold_rests_on_stays():
+    """A hold that is held, sent or committed binds the price it was taken at. A released one binds
+    nothing (tests/test_agreements_and_holds.py has the released, sent and committed cases)."""
     lab = live_lab()
     try:
         c = sales(lab, source="live")
@@ -202,15 +207,17 @@ def test_an_agreement_a_hold_rests_on_stays():
         assert status(agreed) == ("ok", "agreed")
         args = {"load_id": LOAD, "quote_version": agreed["quote_version"]}
         c.do("commit", args)
-        lab.store.inject("read", "timeout", count=5)
-        assert status(c.do("commit", {**args, "caller_confirmation": "yes"})) == ("failed", "record_unavailable")
-        lab.store.clear_faults()
+        faults.arm("F1")                     # the hold is taken, then the process dies before anything is sent
+        with pytest.raises(faults.SimulatedCrash):
+            c.do("commit", {**args, "caller_confirmation": "yes"})
+        faults.clear()
+        assert [h["state"] for h in lab.rows("select state from holds where tenant_id = {t}")] == ["held"]
         assert status(c.do("evaluate_offer", {"load_id": LOAD, "amount": "two thousand"})) == ("rejected", "already_agreed")
-        assert status(c.do("commit", {**args, "caller_confirmation": "no wait"})) == ("ok", "not_confirmed")
         now = negotiation(lab)
         assert (now["state"], now["agreed_price"], now["quote_version"]) == ("agreed", 1800, agreed["quote_version"])
         invariants(lab)
     finally:
+        faults.clear()
         lab.close()
 
 

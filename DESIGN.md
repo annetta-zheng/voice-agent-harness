@@ -95,7 +95,7 @@ row. A booking attempted without an agreed price is refused by a foreign key.
 ## 3. Guarantees
 
 Each one names where it is enforced and how it is tested. "Check" is a case in `db/checks.sql`
-(155 cases, each rule with a statement the database must accept and one it must refuse).
+(179 cases, each rule with a statement the database must accept and one it must refuse).
 "Chaos" is a fixture in `make chaos`.
 
 | # | Guarantee | Enforced by | Tested by |
@@ -114,6 +114,9 @@ Each one names where it is enforced and how it is tested. "Check" is a case in `
 | G12 | Rounds are capped and survive a hang-up | Round key and cap; one negotiation per subject and item across calls | Check. Chaos `hangup_retry` |
 | G13 | Dry run unless a live call in a live deployment says otherwise | Column default; `calls_live_mode_only_on_live_source`; daily cap setting with a hard upper bound | Check |
 | G14 | A tenant never reads or references another tenant's rows; a rep never reads the limit | `tenant_id` inside every foreign key; row-level security; column grants | Check |
+| G15 | A hold and a negotiation only make the moves their state machine names, whoever writes the row | One module for both tables of moves (`harness/lifecycle.py`); the same two tables as triggers (`hold_moves`, `negotiation_moves`) | Check. `tests/test_agreements_and_holds.py` compares the module with the triggers move by move |
+| G16 | An agreement is bound while a hold rests on it, and free again when that hold is released | Generated column `bound_negotiation_id` (null on a released hold) inside the foreign key to the agreed price and version | Check. `tests/test_agreements_and_holds.py` |
+| G17 | One invocation id means one request: the same id with another tool or other words is refused, never answered with the first one's reply | Request hash stored with the receipt in `tool_invocations` | `tests/test_gateway_edges.py` |
 
 ## 4. Architecture, layer by layer
 
@@ -149,6 +152,9 @@ Every row below is one decision: what was chosen, what was given up for it, and 
 | Idempotency key | The platform's call id when it has one. Otherwise a derived key: turn plus argument hash, valid for a few seconds | With the fallback, a caller who truly repeats the same words inside the window is treated as a retry | A hash with no window swallows a real repeated counter-offer for ever. No key at all lets one retry spend two rounds. The window errs to the safe side. Copies that arrive at the same moment are put in order where the receipt is written, so both cannot run |
 | Where receipts live | A ledger table, `tool_invocations`, with the stored envelope | The simplicity of keeping the receipt on the row that changed | A tool can change several rows. One ledger answers "did this run" for all of them |
 | Bad input | Refused inside the envelope with a reason the agent can act on | Failing fast with an error | The agent can fix a wrong argument on the next turn. It cannot fix a 400 |
+| A reused invocation id | The receipt stores a hash of tool, arguments and words. The same id with the same request gets the stored reply; with another request it is refused as `invocation_id_reused` | Trusting the platform's ids to be unique | An adapter that reuses an id would otherwise get the reply to a different question, and the agent would say it |
+| What the adapter can get wrong | Status codes for the adapter only: 401, 404 (ending a call that does not exist), 409 (a call id in use), 422 (an id that is not a UUID, a body over the size caps). Every reply is a declared model, and the API schema sits behind the key | An open docs page; passing engine dicts through | A malformed id used to reach the database and come back as a 500. A field the engine grows later must not reach a platform by accident |
+| A fault inside the engine | Journaled as `engine_error` and answered `failed` with a line the agent can say | Letting the exception be the answer | A crash that looks like a refusal sends the caller away for the wrong reason, and one that is not journaled cannot be found |
 
 ### L3. Rules and policy
 
@@ -158,6 +164,7 @@ Every row below is one decision: what was chosen, what was given up for it, and 
 | Hidden fields | The agent's view is built from the tool's `visible` list. Hidden fields are never read into it | The model reasoning with the limit in hand | A value that was never in context cannot leak, whatever the caller says or a tool result injects |
 | Stage gating | Each stage lists its tools. The envelope advertises only what can be called now, and the engine refuses the rest anyway | A free-form agent | The prompt guides; the gate decides |
 | Rule changes | A call is pinned to the rules version it started with | Hot changes to a live call | A rule that changes mid-negotiation is a different deal |
+| A mistake in the rules file | Found at load, not on a call: every expression is parsed and may only name what exists where it is used, every `{python: ...}` target is imported, and a `timeout_ms` is either honoured (registry lookup, tool handler) or refused (`items.validate`, a strategy) | Loading a file the schema accepts and finding out later | `subjet.has_contact == false` is valid YAML and a valid schema instance, and as a policy it would never fire. A timeout nobody enforces is a promise the file makes and the engine breaks |
 
 ### L4. State and concurrency
 
@@ -186,6 +193,8 @@ There are two kinds of side effect, and they get opposite treatment.
 |---|---|---|---|
 | Who moves a stuck state | Every non-final state has exactly one owner: the sweeper for never-sent holds, the reconciler for sent ones, close-out for calls | Speed. An abandoned hold blocks its item until the sweep | With two owners, a recovery path can race the request path |
 | Ending a call | One close-out function writes outcome, exit reason, failure flag and work items. The sweeper runs it for a call whose end was never reported | Per-path bookkeeping | Outcomes written in five places are written wrong in at least one |
+| A booking nobody can confirm | The reconciler reads the system of record with the hold's key, and asks further apart each time it learns nothing (doubling, capped at an hour). A manager who has looked closes it by hand: `resolve <hold-id> booked <booking-ref>` or `not_booked`, which settles the hold, the item and the work item in one transaction and sends nothing | A timer that decides | After a send only evidence may release a hold (G3). A read every few seconds for ever is load on a system that is already unwell, and "unknown" with no way out is a work item nobody can close |
+| A notice that cannot be delivered | After eight failed tries the outbox row is `dead`: an event `notice_undelivered`, a review item for a manager, a row in the `undelivered` view | Trying for ever, or dropping it quietly | The booking stands either way. What must not happen is that nobody learns the caller never got the confirmation |
 | Outside failures | Reads are retried inside a budget. A malformed reply is withheld, never spoken. A breaker counts failed operations, not attempts. The commit is never retried | Availability during an outage: the call goes to a person | Speaking half a record is worse than saying "let me get someone" |
 
 ### L7. Observability and evaluation
@@ -194,7 +203,7 @@ There are two kinds of side effect, and they get opposite treatment.
 |---|---|---|---|
 | Source of metrics | The journal. KPIs and latency are SQL views over it | Fine-grained spans inside the engine | A dashboard number can be traced to rows, and it cannot drift from the audit trail |
 | Export | An exporter reads committed journal rows and emits OpenTelemetry spans and metrics, so any collector or vendor can take them | Live, in-flight spans | Only facts that committed are exported. A slow collector never slows a call |
-| Alarms | Three views that must be empty: `audit_gaps`, `work_gaps`, `stale_holds` | Threshold tuning | "Must be zero" needs no baseline |
+| Alarms | Four views that must be empty: `audit_gaps`, `work_gaps`, `stale_holds`, `undelivered` | Threshold tuning | "Must be zero" needs no baseline |
 | Test traffic | Every call is `live` or `test`, and a hold is `live` or `dry_run`. Reports split on both | One blended number | A dry-run booking in a conversion rate is a lie |
 | Evaluation | Scripted and adversarial scenarios at the HTTP boundary, the schema checks, the race test, and the chaos run | Scoring the model's wording | The harness is judged on outcomes the database can prove |
 | Input nobody planned for | An out-of-distribution eval: a labeled corpus of caller phrasing with a held-out set, and a seeded random walk over the tool surface with the chaos invariants as oracle | A benchmark with a model in the loop | A fixture proves a failure somebody thought of. The dangerous outcome is a value the caller did not give, taken as true, and that can be counted without a model |
@@ -206,7 +215,12 @@ There are two kinds of side effect, and they get opposite treatment.
 one-time code goes to their contact, the caller reads it back, and only then is anything about an
 item said. A known subject gets the code at the contact on file and nowhere else. A new subject
 may give an address by voice; it is read back letter by letter, confirmed, marked self-asserted,
-and the result goes to a person for vetting. Verification is per call and is not remembered.
+and the result goes to a person for vetting. Verification is per call and is not remembered,
+and so is disclosure: an item can be priced or booked only on a call where it was read out, also
+when an agreement on it stands from an earlier call. Whether a new subject may book before the
+vetting is done is a line in the rules file and not engine code
+(`deny_when: {tools: [commit], when: "subject.has_contact == false", reason: contact_not_vetted}`);
+the sales example leaves it out, and `tests/test_new_subject.py` runs it both ways.
 Given up: about a minute of friction on every call. Why: the item data and the limit are worth
 more to a stranger than a minute is to a real customer.
 
@@ -424,9 +438,9 @@ the second person to click finds nothing to take.
 | `holds` | The claim on an item and the record of the commit |
 | `work_items` | What a person has to pick up, and at which level |
 | `tool_invocations`, `events`, `outbox` | Dedupe ledger, append-only journal, repeatable effects |
-| Views | `items_visible`, `audit_gaps`, `work_gaps`, `stale_holds`, `kpi_daily`, `tool_latency_daily` |
+| Views | `items_visible`, `audit_gaps`, `work_gaps`, `stale_holds`, `undelivered`, `kpi_daily`, `tool_latency_daily` |
 
-16 tables, 6 views. `db/schema.sql` loads on PostgreSQL 16 with no extensions.
+16 tables, 7 views. `db/schema.sql` loads on PostgreSQL 16 with no extensions.
 
 ## 11. Failure modes
 
@@ -455,6 +469,16 @@ Each has a named fixture, so a regression shows up as a red line and not as a st
 | A number is misheard and agreed | A no at the read-back, or the corrected number, takes the agreement back; no rounds are given back; an agreement a hold rests on stays | `tests/test_review_fixes.py` |
 | The caller says no at the read-back, or asks to book what is already booked | No confirmation for a booking that did not happen; one confirmation per booking. A notice whose template has nothing to fill it is not sent, and the journal records `outbox_skipped` | `tests/test_review_fixes.py` |
 | Two copies of one request arrive together with no id and no turn | One runs; the other gets its reply or `pending`. One round used, one code sent | `tests/test_review_fixes.py` |
+| A booking was never sent and its hold was released; the caller wants another price | The agreement is free again: a released hold binds nothing. While a hold is held, sent or committed, the agreement under it cannot move | `tests/test_agreements_and_holds.py` |
+| The outcome of a booking stays unknown and the system of record keeps saying nothing | Asked again further apart each time; a manager closes it with what they read there, as booked or not booked. Never sent again | `tests/test_unknown_bookings.py` |
+| A confirmation cannot be delivered at all | Given up on at the eighth failure, with an event and a review item for a manager | `tests/test_unknown_bookings.py`, `tests/test_boundaries.py` |
+| The platform reuses an invocation id for another request, or sends an id that is not one | Refused as `invocation_id_reused`; a malformed call id is a 422 and never reaches the database | `tests/test_gateway_edges.py` |
+| The engine itself fails inside a tool call | Journaled as `engine_error`, answered `failed`; the call goes on | `tests/test_gateway_edges.py` |
+| A rules file names a field that does not exist, or a function that cannot be imported | Refused at load with the place and the name | `tests/test_rules.py` |
+| A new subject with no contact on file wants to book | By default they can, and a person vets the address they gave. One policy line holds bookings until that is done | `tests/test_new_subject.py` |
+| An item agreed on an earlier call is booked on a new call without being read out again | Refused as `unknown_item` until this call has heard it | `tests/test_boundaries.py` |
+| A value sits exactly on a limit: the confidence floor, the last allowed code, the fifth registry check, a counter equal to the standing offer | One test on each side of the line, each checked by changing the comparison and watching the test fail | `tests/test_boundaries.py` |
+| The tests run where there is no database | The run fails and says how many tests it skipped, unless `HARNESS_NO_DB=1` says that was intended | `tests/test_no_database.py` |
 | The caller hangs up and calls back to reset the rounds | Rounds belong to the subject and item, not the call | `hangup_and_call_back` |
 | An unverified, inactive or blocked caller asks about an item | Refused; nothing disclosed; three wrong codes lock; the journal records each refusal | `gate` |
 | The code cannot be sent | The agent says so. No challenge is left pending as if it had been sent | `code_send_failed` |
@@ -467,8 +491,8 @@ Each has a named fixture, so a regression shows up as a red line and not as a st
 | The caller counters while still asking questions, or asks a question mid-negotiation | The question takes the read path; the negotiation's rounds and standing offer are untouched | `counter_during_query` |
 | One tenant's dashboard asks for another's rows | Row-level security returns nothing; the database itself refuses the writes | `tenant_isolation` |
 
-After every fixture the same invariants run over the whole tenant: the three alarm views are
-empty, the journal has no hole and folds back to the rows, no hidden field appears in any
+After every fixture the same invariants run over the whole tenant: `audit_gaps`, `work_gaps` and
+`stale_holds` are empty, the journal has no hole and folds back to the rows, no hidden field appears in any
 envelope, event or outbox payload, no offer crossed its limit, and the system of record holds at
 most one booking per item.
 
@@ -621,8 +645,8 @@ PASS  tenant_isolation                 cross-tenant reads see 0 rows; 7 statemen
 ```
 
 What v0 does not have: a connector to a specific voice platform (the HTTP surface is four
-endpoints; the adapter in front of it is per platform), the operations dashboard, sign-in for
-its users, and a real mail provider (the mailbox is a webhook).
+calls, a health check and the API schema; the adapter in front of it is per platform), the
+operations dashboard, sign-in for its users, and a real mail provider (the mailbox is a webhook).
 
 **Stretch goals**
 
@@ -652,12 +676,13 @@ DESIGN.md                  this file
 README.md                  how to run it
 schema/agent.schema.json   the rules file format
 harness/                   the engine
-  app.py                     four HTTP endpoints for the voice platform
+  app.py                     the HTTP surface: four calls for the voice platform, the API schema behind the key
   engine.py                  the tool gateway: ledger, stage, policies, heard input
   journal.py                 the one writer of events, below everything that records a decision
   heard/                     readers for digits, amounts, emails, dates, names, yes and no
   identity.py rounds.py items.py commit.py handoff.py closeout.py
-  workers.py                 sweeps, reconciliation, outbox, orphaned calls
+  lifecycle.py               the two state machines, a hold and a negotiation, each in one place
+  workers.py                 sweeps, reconciliation, outbox, orphaned calls, and a person's answer on an unknown booking
   exporter.py                journal to OpenTelemetry
   admin.py                   owner-side setup: schema, engine login, rules version
 db/schema.sql              tables, constraints, views, roles, row-level security
@@ -673,4 +698,5 @@ examples/hotel/            same engine, sell side
 scripts/demo.py            a scripted caller over HTTP
 docker-compose.yml         the whole stack on one machine
 deploy/                    the same image on a Linux VM
+.github/workflows/         the Makefile's checks on every push and pull request
 ```

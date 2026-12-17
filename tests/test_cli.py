@@ -35,6 +35,8 @@ def test_config_defaults_are_the_safe_ones():
     ("a@evil-b.example", ("@b.example",), False),
     ("a@b.example", (".example",), True),
     ("a@b.example.com", (".example",), False),
+    ("xa@b.example", ("a@b.example",), False),              # a full address is exact, never a suffix
+    ("a@b.example", ("b.example",), False),                  # a bare domain is not a pattern: write "@b.example"
 ])
 def test_recipient_allowlist(address, allowlist, expected):
     assert recipient_allowed(address, allowlist) is expected

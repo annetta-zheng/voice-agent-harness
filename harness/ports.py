@@ -32,6 +32,20 @@ class Record(Protocol):
                 headers: dict | None = None) -> tuple[int, object]: ...
 
 
+class _Timed:
+    def __init__(self, record: Record, seconds: float):
+        self.record, self.seconds = record, seconds
+
+    def request(self, method, path, json=None, timeout=None, headers=None):
+        return self.record.request(method, path, json=json, timeout=self.seconds if timeout is None else timeout, headers=headers)
+
+
+def timed(record: Record, target: dict) -> Record:
+    """The record as a rules file's function gets it: `timeout_ms` on its line is the timeout of
+    every request the function makes without one of its own."""
+    return _Timed(record, target["timeout_ms"] / 1000) if "timeout_ms" in target else record
+
+
 class Mailbox(Protocol):
     def deliver(self, to: str, subject: str, text: str, key: str) -> None: ...
 

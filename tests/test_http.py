@@ -1,4 +1,4 @@
-"""The four endpoints a platform talks to, with the real engine behind them."""
+"""The endpoints a platform talks to, with the real engine behind them."""
 
 import dataclasses
 import types

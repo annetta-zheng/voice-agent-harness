@@ -98,6 +98,9 @@ def test_a_nul_character_is_dropped_at_the_door(lab):
     call = lab.verified_call()
     r = lab.tool(call, "find_items", {"origin": "Dal\x00las", "destination": "Memphis"}, caller_text="\x00", invocation_id="a\x00b")
     assert r["status"] in STATUSES and r["reason"] != "engine_error"
-    again = lab.tool(call, "find_items", {"origin": "anything else"}, invocation_id="ab")      # the same id once the NUL is gone
+    # the same id and the same request once the NUL is gone: the stored reply
+    again = lab.tool(call, "find_items", {"origin": "Dallas", "destination": "Memphis"}, caller_text="", invocation_id="ab")
     assert again == r
+    other = lab.tool(call, "find_items", {"origin": "anything else"}, invocation_id="ab")
+    assert (other["status"], other["reason"], other["data"]) == ("rejected", "invocation_id_reused", {})
     assert lab.engine.end_call(call, "bye\x00", "hang\x00up")["outcome"]
