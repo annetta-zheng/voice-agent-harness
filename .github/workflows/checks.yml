@@ -29,6 +29,8 @@ jobs:
         run: make design
       - name: Schema accept and reject cases
         run: make checks
+      - name: The race in SQL alone
+        run: make race-sql
       - name: Tests with the coverage gate
         run: make coverage
       - name: Failure fixtures

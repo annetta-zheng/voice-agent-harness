@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 from . import rules
 
@@ -10,7 +11,7 @@ from . import rules
 def main(paths: list[str]) -> int:
     failed = 0
     for path in paths:
-        found = rules.problems(rules.load_doc(path))
+        found = rules.problems(rules.load_doc(path), Path(path).parent)
         if found:
             failed += 1
             print(f"{path}: {len(found)} problem(s)")

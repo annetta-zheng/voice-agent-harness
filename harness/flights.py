@@ -48,9 +48,12 @@ class Flights:
             with self._lock:
                 self._flights.pop(key, None)
                 if ttl > 0 and not f.cancelled() and f.exception() is None:
-                    value = f.result()
+                    value, at = f.result(), time.monotonic()
+                    # Nothing else ever removes an entry nobody asks for again, so storing one sweeps the expired.
+                    for old in [k for k, (expires, _) in self._cache.items() if expires <= at]:
+                        del self._cache[old]
                     # An empty answer is cached for a shorter time: "nothing yet" goes stale fastest.
-                    self._cache[key] = (time.monotonic() + (ttl / 3 if empty(value) else ttl), value)
+                    self._cache[key] = (at + (ttl / 3 if empty(value) else ttl), value)
         future.add_done_callback(finished)
         return future, "started"
 
@@ -66,6 +69,10 @@ class Flights:
         with self._lock:
             flight = self._flights.get(key)
         return time.monotonic() - flight[1] if flight else None
+
+    def cached(self) -> int:
+        with self._lock:
+            return len(self._cache)
 
     def drop(self, key: str) -> None:
         with self._lock:

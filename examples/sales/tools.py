@@ -38,7 +38,7 @@ def read_load(raw: dict) -> dict | None:
         local = datetime.fromisoformat(raw["pickup_at"]).replace(tzinfo=tz)
         posted, limit = Decimal(str(raw["posted_rate"])), Decimal(str(raw["max_rate"]))
         miles = int(raw["miles"])
-    except (ValueError, KeyError, ArithmeticError):
+    except (ValueError, KeyError, TypeError, ArithmeticError):      # TypeError: a field of the wrong type, e.g. a number for a time zone
         return None
     if not 0 < posted <= limit or miles <= 0:
         return None

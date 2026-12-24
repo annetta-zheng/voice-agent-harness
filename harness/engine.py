@@ -132,7 +132,7 @@ class Engine:
         self.tenant_id = str(cfg.tenant_id)
         self.env = {**cfg.env, "BOOKING_MODE": cfg.booking_mode}
         self.flights = Flights()
-        self.early: dict = {}                # (call_id, field) -> flight key of an early read
+        self.early: dict = {}                # (call_id, field) -> (flight key of an early read, when it started)
         with self.db.tx() as conn:
             tenant = conn.execute("select tz from tenants where tenant_id = %s", (self.tenant_id,)).fetchone()
             ruleset = conn.execute("select sha256 from rulesets where tenant_id = %s and rules_version = %s",
@@ -170,7 +170,10 @@ class Engine:
 
     def end_call(self, call_id: str, transcript: str | None = None, reason: str | None = None) -> dict:
         with self.db.tx() as conn:
-            return closeout.close_call(self, conn, call_id, _no_nul(reason) or "ended", _no_nul(transcript))
+            closed = closeout.close_call(self, conn, call_id, _no_nul(reason) or "ended", _no_nul(transcript))
+        if closed["status"] == "closed":
+            self._early_forget(lambda call, started: call == str(call_id))       # read-backs nobody will answer now
+        return closed
 
     def failed(self, call_id: str, tool: str, exc: BaseException) -> dict:
         """An exception escaped a tool call. The caller still hears a sentence, and the call's journal
@@ -235,7 +238,9 @@ class Engine:
             return self._write(ctx, lambda j, conn: handler.refused(conn, j, ctx, early) if handler is not None else early)
         if ctx.tool == self.rules.commit_tool:
             return commit.run(self, ctx)
-        if handler.claims_first:
+        if handler.claims_first and req.memo.get("claimed") != ctx.key:
+            # Once per request, not once per attempt: after a lost compare-and-set this request comes back
+            # here holding the row it took, and must not mistake it for another delivery's.
             claimed = self._claim(ctx)
             if claimed is not None:
                 return claimed
@@ -467,11 +472,21 @@ class Engine:
         key = items.read_key(self, ctx.tool, values)
         self.flights.start(key, lambda: items.fetch(self, ctx.tool_def, values),
                            seconds(ctx.tool_def.get("cache_ttl", "30s")), items.is_empty)
-        self.early[(ctx.call_id, f"{ctx.tool}.{arg}")] = key
+        # A call whose end was never reported here is closed by the orphan sweep, in another process. Past
+        # that age nothing can answer its read-back, so its entry goes when the next early read comes in.
+        too_old = time.monotonic() - seconds(self.rules.doc.get("closeout", {}).get("orphan_after", "30m"))
+        self._early_forget(lambda call, started: started < too_old)
+        self.early[(ctx.call_id, f"{ctx.tool}.{arg}")] = (key, time.monotonic())
         ctx.extra_events.append(("early_read", {"tool": ctx.tool, "started": True}))
 
+    def _early_forget(self, gone) -> None:
+        for at in [at for at, (_, started) in list(self.early.items()) if gone(at[0], started)]:
+            found = self.early.pop(at, None)
+            if found is not None:
+                self.flights.drop(found[0])
+
     def _early_done(self, ctx: Ctx, fieldname: str, used: bool) -> None:
-        key = self.early.pop((ctx.call_id, fieldname), None)
+        key, _ = self.early.pop((ctx.call_id, fieldname), (None, None))
         if key is not None:
             if not used:
                 self.flights.drop(key)          # never spoken: the corrected value is read again

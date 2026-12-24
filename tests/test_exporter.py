@@ -1,7 +1,5 @@
 """Journal rows become spans: one trace per call, one span per tool call, nothing a caller said."""
 
-import time
-
 import pytest
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -32,10 +30,9 @@ def test_a_call_is_one_trace_and_the_cursor_moves_once(lab, exported):
     lab.tool(call, "no_such_tool", {}, turn=11)
     lab.end(call)
     rows = lab.one("select count(*) from events where tenant_id = {t}")
-    assert exp.cursor() == 0
-    time.sleep(1.2)                         # rows younger than a second are left for the next pass
-    assert exp.run_once() == rows
-    assert exp.run_once() == 0 and exp.cursor() > 0
+    assert exp.cursor() == (0, 0)
+    assert exp.run_once() == rows           # nothing is in flight, so nothing waits
+    assert exp.run_once() == 0 and exp.cursor() > (0, 0)
     done = spans.get_finished_spans()
     assert len(done) == rows
     assert {format(s.context.trace_id, "032x") for s in done} == {call.replace("-", "")}
@@ -57,17 +54,19 @@ def test_a_failed_tool_call_is_an_error_span(lab, exported):
     lab.store.inject("search", "error", count=9)
     r = lab.tool(call, "find_items", {"origin": "Dallas"}, turn=9)
     assert (r["status"], r["reason"]) == ("failed", "record_unavailable")
-    time.sleep(1.2)
     exp.run_once()
     errors = [s for s in spans.get_finished_spans() if s.status.status_code is StatusCode.ERROR]
     assert [s.name for s in errors] == ["tool find_items"]
 
 
 def test_an_unreadable_cursor_starts_from_the_beginning(lab, tmp_path):
-    (tmp_path / "cursor").write_text("not a number")
     exp = Exporter(lab.engine.db, lab.tenant_id, str(tmp_path / "cursor"))
     try:
-        assert exp.cursor() == 0
+        for text in ("not a number", "4711", "1:2:3", ""):       # 4711: a cursor from before it was a pair
+            (tmp_path / "cursor").write_text(text)
+            assert exp.cursor() == (0, 0)
+        (tmp_path / "cursor").write_text("812:4711\n")
+        assert exp.cursor() == (812, 4711)
     finally:
         exp.tracer_provider.shutdown()
         exp.meter_provider.shutdown()
@@ -82,7 +81,6 @@ def test_trace_ids_come_from_call_ids():
 
 def test_one_pass_from_the_command_line(lab, tmp_path, monkeypatch, capsys):
     lab.call()
-    time.sleep(1.2)
     for key, value in {"HARNESS_DSN": lab.dsn, "HARNESS_TENANT_ID": lab.tenant_id, "HARNESS_RULES": "examples/sales/agent.yaml",
                        "HARNESS_CODE_KEY": "k", "HARNESS_EXPORT_CURSOR": str(tmp_path / "cursor")}.items():
         monkeypatch.setenv(key, value)

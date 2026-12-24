@@ -207,12 +207,12 @@ def run(engine, ctx) -> dict:
     fault("F1")
 
     # -- the item, read again, uncached, with no transaction open ---------------------------------
-    problem, refreshed = None, None
+    problem, refreshed, broke = None, None, None
     try:
         method, path = items.target(guard["fresh_read"]["http"])
         status, body = read_with_retry(engine.record, method, path.format(ref=item["external_ref"]), None,
                                        guard["fresh_read"].get("timeout_ms", 2000) / 1000, 4.0, auth_headers(guard["fresh_read"]))
-        refreshed = rules.resolve(rules.doc["items"]["validate"])(body) if status == 200 else None
+        refreshed, broke = items.read_record(rules, body) if status == 200 else (None, None)
         if status == 404 or (refreshed is not None and refreshed["status"] != "open"):
             problem = envelope("rejected", "item_gone", say="I'm sorry, that one is no longer available.")
         elif refreshed is None:
@@ -229,6 +229,9 @@ def run(engine, ctx) -> dict:
                 return done
             j = Journal(engine, conn, ctx.call_id)
             release(engine, conn, j, hold_id, item["item_id"], "never_sent")
+            if broke:
+                j.add("record_unreadable", item_id=item["item_id"], tool=ctx.tool, key=ctx.key, result="error", reason=broke,
+                      payload={"hold_id": hold_id})
             if refreshed is not None:
                 row = items.upsert(conn, engine, refreshed)
                 if problem["reason"] == "item_changed":
@@ -297,7 +300,8 @@ def _changed(rules, item: dict, fresh: dict, neg: dict | None, price) -> bool:
 
 def send(engine, handler: dict, ref: str, hold_id: str, price, subject: dict | None) -> tuple[str, str | None]:
     """Exactly one request. Returns ('booked', ref) | ('refused', None) | ('unknown', None).
-    Anything that is not an explicit yes or an explicit no is unknown."""
+    Anything that is not an explicit yes or an explicit no is unknown: a success code alone, without
+    the word and a reference, is not a yes."""
     body = {"key": hold_id, "subject": (subject or {}).get("external_key")}
     if price is not None:
         body["price"] = float(price)
@@ -312,7 +316,7 @@ def send(engine, handler: dict, ref: str, hold_id: str, price, subject: dict | N
     except Exception:          # a timeout, a reset, a bug in an adapter: all the same question mark
         return "unknown", None
     reply = reply if isinstance(reply, dict) else {}
-    if status == 200 and reply.get("status") == "booked" and reply.get("ref"):
+    if 200 <= status < 300 and reply.get("status") == "booked" and reply.get("ref"):      # 201 Created is a yes too
         return "booked", str(reply["ref"])
     if status in (404, 409, 410, 422) and reply.get("status") == "refused":
         return "refused", None

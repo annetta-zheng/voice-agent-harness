@@ -76,24 +76,31 @@ class Exporter:
         self.events = meter.create_counter("harness.events", description="Journal events by type and result")
         self.latency = meter.create_histogram("harness.tool.duration", unit="ms", description="Tool call duration as the caller waited for it")
 
-    def cursor(self) -> int:
+    def cursor(self) -> tuple[int, int]:
+        """(txid, event_id) of the last row handed over. A file that is missing or unreadable (one
+        written before the cursor was a pair, too) starts over: rows repeat, none is skipped."""
         try:
-            return int(self.cursor_path.read_text().strip())
+            txid, event_id = self.cursor_path.read_text().strip().split(":")
+            return int(txid), int(event_id)
         except (OSError, ValueError):
-            return 0
+            return 0, 0
 
     def run_once(self, limit: int = 500) -> int:
-        """Export journal rows after the cursor. The cursor moves after the spans are handed over, so a
-        crash repeats a batch (the backend sees duplicates) and never skips one."""
-        after = self.cursor()
+        """Export journal rows after the cursor, in the order (transaction, event_id), and only rows of
+        transactions older than the oldest one still open. Below that line nothing can appear any more,
+        so the cursor never passes a row that commits late. A transaction left open holds the export
+        back; it cannot make it skip. The cursor moves after the spans are handed over, so a crash
+        repeats a batch (the backend sees duplicates) and never skips one."""
+        after_txid, after_event = self.cursor()
         with self.db.tx() as conn:
             rows = conn.execute(
-                """select e.event_id, e.call_id, e.seq, e.type, e.tool, e.result, e.reason, e.duration_ms, e.payload, e.at,
-                          c.rules_version, c.mode, c.stage
+                """select e.event_id, e.txid::text as txid, e.call_id, e.seq, e.type, e.tool, e.result, e.reason, e.duration_ms,
+                          e.payload, e.at, c.rules_version, c.mode, c.stage
                      from events e join calls c using (tenant_id, call_id)
-                    where e.tenant_id = %s and e.event_id > %s
-                      and e.at < now() - interval '1 second'       -- let transactions that started earlier commit first
-                    order by e.event_id limit %s""", (self.tenant_id, after, limit)).fetchall()
+                    where e.tenant_id = %s
+                      and e.txid < pg_snapshot_xmin(pg_current_snapshot())
+                      and (e.txid, e.event_id) > (%s::xid8, %s)
+                    order by e.txid, e.event_id limit %s""", (self.tenant_id, str(after_txid), after_event, limit)).fetchall()
         for r in rows:
             end = int(r["at"].timestamp() * 1e9)
             start = end - int((r["duration_ms"] or 0) * 1e6)
@@ -123,7 +130,7 @@ class Exporter:
                 self.latency.record(r["duration_ms"], {"tool": r["tool"], "status": str((r["payload"] or {}).get("status"))})
         if rows:
             self.tracer_provider.force_flush()
-            self.cursor_path.write_text(str(rows[-1]["event_id"]))
+            self.cursor_path.write_text(f"{rows[-1]['txid']}:{rows[-1]['event_id']}")
         return len(rows)
 
     def close(self) -> None:

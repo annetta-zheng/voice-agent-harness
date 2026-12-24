@@ -100,7 +100,7 @@ Each one names where it is enforced and how it is tested. "Check" is a case in `
 
 | # | Guarantee | Enforced by | Tested by |
 |---|---|---|---|
-| G1 | One item has at most one active hold, however many callers say yes at once | Partial unique index `holds_one_active_per_item` | `db/race.sh`: N parallel sessions, exactly one insert wins. Chaos `race_one_item` |
+| G1 | One item has at most one active hold, however many callers say yes at once | Partial unique index `holds_one_active_per_item` | `db/race.sh` (`make race-sql`, on every push): N parallel sessions, exactly one insert wins. Chaos `race_one_item` |
 | G2 | An irreversible commit is sent at most once per hold, and the send is recorded before it happens | `dispatches in (0,1)`, conditional update, `holds_dispatch_recorded` | Check. Chaos `crash_f1` to `crash_f4` |
 | G3 | After a send, no timer ever releases the hold. Only an explicit refusal from the system of record, or a person, does | `holds_sent_released_only_on_evidence` | Check. Chaos `crash_f3` |
 | G4 | Nothing about an item is disclosed until the registry passed the subject and a one-time code sent to their contact was confirmed | Foreign-key chain: challenge needs an eligible call, a verified call needs its own verified challenge, disclosure needs a verified call | Check. Chaos `gate_unverified` |
@@ -164,7 +164,7 @@ Every row below is one decision: what was chosen, what was given up for it, and 
 | Hidden fields | The agent's view is built from the tool's `visible` list. Hidden fields are never read into it | The model reasoning with the limit in hand | A value that was never in context cannot leak, whatever the caller says or a tool result injects |
 | Stage gating | Each stage lists its tools. The envelope advertises only what can be called now, and the engine refuses the rest anyway | A free-form agent | The prompt guides; the gate decides |
 | Rule changes | A call is pinned to the rules version it started with | Hot changes to a live call | A rule that changes mid-negotiation is a different deal |
-| A mistake in the rules file | Found at load, not on a call: every expression is parsed and may only name what exists where it is used, every `{python: ...}` target is imported, and a `timeout_ms` is either honoured (registry lookup, tool handler) or refused (`items.validate`, a strategy) | Loading a file the schema accepts and finding out later | `subjet.has_contact == false` is valid YAML and a valid schema instance, and as a policy it would never fire. A timeout nobody enforces is a promise the file makes and the engine breaks |
+| A mistake in the rules file | Found at load, not on a call: every expression is parsed and may only name what exists where it is used, every `{python: ...}` target is imported, what the engine reads by name is there under that name (the arguments of a builtin, the item argument, `{ref}` in a booking path, the instruction files) and inside what the tables hold (rounds, codes), and a `timeout_ms` is either honoured (registry lookup, tool handler) or refused (`items.validate`, a strategy) | Loading a file the schema accepts and finding out later | `subjet.has_contact == false` is valid YAML and a valid schema instance, and as a policy it would never fire. A timeout nobody enforces is a promise the file makes and the engine breaks |
 
 ### L4. State and concurrency
 
@@ -202,8 +202,8 @@ There are two kinds of side effect, and they get opposite treatment.
 | Decision | Chosen | Given up | Why |
 |---|---|---|---|
 | Source of metrics | The journal. KPIs and latency are SQL views over it | Fine-grained spans inside the engine | A dashboard number can be traced to rows, and it cannot drift from the audit trail |
-| Export | An exporter reads committed journal rows and emits OpenTelemetry spans and metrics, so any collector or vendor can take them | Live, in-flight spans | Only facts that committed are exported. A slow collector never slows a call |
-| Alarms | Four views that must be empty: `audit_gaps`, `work_gaps`, `stale_holds`, `undelivered` | Threshold tuning | "Must be zero" needs no baseline |
+| Export | An exporter reads committed journal rows and emits OpenTelemetry spans and metrics, so any collector or vendor can take them. It walks the journal by (transaction, event id) and stops at the oldest transaction still open | Live, in-flight spans. A transaction left open holds the export back | Only facts that committed are exported, and a row that commits late is exported late, never skipped: event ids are handed out at insert, not at commit, so they do not arrive in order. A slow collector never slows a call |
+| Alarms | Three views that must be empty: `audit_gaps`, `work_gaps`, `stale_holds`. A never-sent hold is stale a minute past the tenant's own sweep age, not at a fixed age. `undelivered` lists notices given up on; each has a work item, and a bad address is not a broken invariant | Threshold tuning | "Must be zero" needs no baseline |
 | Test traffic | Every call is `live` or `test`, and a hold is `live` or `dry_run`. Reports split on both | One blended number | A dry-run booking in a conversion rate is a lie |
 | Evaluation | Scripted and adversarial scenarios at the HTTP boundary, the schema checks, the race test, and the chaos run | Scoring the model's wording | The harness is judged on outcomes the database can prove |
 | Input nobody planned for | An out-of-distribution eval: a labeled corpus of caller phrasing with a held-out set, and a seeded random walk over the tool surface with the chaos invariants as oracle | A benchmark with a model in the loop | A fixture proves a failure somebody thought of. The dangerous outcome is a value the caller did not give, taken as true, and that can be counted without a model |
@@ -302,9 +302,9 @@ Several callers are negotiating on the same item. Two say yes within the same se
    anywhere for the loser.
 4. From then on, search leaves the held item out.
 
-`db/race.sh` runs this with real concurrent sessions that start at the same instant. With 24
-callers: 1 won, 23 refused, 1 active hold. The same script delivers one tool call 24 times at
-once: the handler runs once and 23 deliveries find the ledger row.
+`db/race.sh` (`make race-sql`) runs this with real concurrent sessions that start at the same
+instant. With 24 callers: 1 won, 23 refused, 1 active hold. The same script delivers one tool
+call 24 times at once: the handler runs once and 23 deliveries find the ledger row.
 
 A dry-run hold excludes other dry-run holds and never blocks a live one, so test calls cannot take
 real inventory out of play.
@@ -475,6 +475,12 @@ Each has a named fixture, so a regression shows up as a red line and not as a st
 | The platform reuses an invocation id for another request, or sends an id that is not one | Refused as `invocation_id_reused`; a malformed call id is a 422 and never reaches the database | `tests/test_gateway_edges.py` |
 | The engine itself fails inside a tool call | Journaled as `engine_error`, answered `failed`; the call goes on | `tests/test_gateway_edges.py` |
 | A rules file names a field that does not exist, or a function that cannot be imported | Refused at load with the place and the name | `tests/test_rules.py` |
+| A rules file calls something the engine reads by another name (the `code` argument, `{ref}` in the fresh read), names instructions that are not there, or asks for more than a table holds | Refused at load. Before, it loaded and failed on the first caller who got that far: a right code locked out, a live booking that raised after the hold was taken | `tests/test_second_review.py` |
+| Another tool call of the same call lands while a one-time code is being mailed | The code that was mailed is the code on record, and it verifies. One mail | `tests/test_second_review.py` |
+| A record makes the domain's own function raise, in a search, a fresh read or the reconciler | The record is withheld like any other the engine cannot read, and the journal says `record_unreadable` | `tests/test_second_review.py` |
+| One worker job fails, or one hold cannot be settled | The other jobs and the other holds still get their turn; the pass names the job that failed and `--once` exits nonzero | `tests/test_second_review.py` |
+| A journal row commits after a later row was exported | Exported on the next pass, in transaction order | `tests/test_second_review.py` |
+| The system of record confirms a booking with 201 | A booking: any success code that says `booked` and gives a reference. A success code without them is still no answer | `tests/test_second_review.py` |
 | A new subject with no contact on file wants to book | By default they can, and a person vets the address they gave. One policy line holds bookings until that is done | `tests/test_new_subject.py` |
 | An item agreed on an earlier call is booked on a new call without being read out again | Refused as `unknown_item` until this call has heard it | `tests/test_boundaries.py` |
 | A value sits exactly on a limit: the confidence floor, the last allowed code, the fifth registry check, a counter equal to the standing offer | One test on each side of the line, each checked by changing the comparison and watching the test fail | `tests/test_boundaries.py` |

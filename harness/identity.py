@@ -19,7 +19,7 @@ from .config import recipient_allowed
 from .envelope import envelope
 from .handler import Handler
 from .ports import DeliveryError, RecordError, timed
-from .rules import seconds
+from .rules import CODE_CAP, seconds
 
 MAX_REGISTRY_CHECKS = 5
 
@@ -104,7 +104,7 @@ class SendCode(Handler):
         elif not ctx.req.args.get("destination"):
             return envelope("needs_clarification", "destination_needed", ask="What email address should I send the code to?")
         sends = conn.execute("select count(*) as n from challenges where tenant_id = %s and call_id = %s", (t, ctx.call_id)).fetchone()["n"]
-        if sends >= min(3, int(ctx.settings.get("code_max_sends", 3))):
+        if sends >= min(CODE_CAP, int(ctx.settings.get("code_max_sends", CODE_CAP))):
             ctx._cache["handoff"] = "Reached the limit of one-time codes for one call without verifying."
             return envelope("handoff", "too_many_codes", say="I've sent as many codes as I can on one call. Let me get a person to help.")
         limit = ctx.rules.policy("attempt_limit")
@@ -193,7 +193,7 @@ class CheckCode(Handler):
             j.add("code_checked", tool=ctx.tool, key=ctx.key, payload={"ok": False, "why": "expired"})
             return envelope("rejected", "code_expired", say="That code has expired. I can send you a new one.")
         limit = ctx.rules.policy("attempt_limit")
-        cap = min(3, int(ctx.rules.number(limit["max"], ctx.settings) if limit else ctx.settings.get("code_max_attempts", 3)))
+        cap = min(CODE_CAP, int(ctx.rules.number(limit["max"], ctx.settings) if limit else ctx.settings.get("code_max_attempts", CODE_CAP)))
         given = code_hash(ctx.engine.cfg.code_key, ctx.call_id, str(ctx.values.get("code", "")))
         if not hmac.compare_digest(given, bytes(ch["code_hmac"])):
             attempts = ch["attempts"] + 1

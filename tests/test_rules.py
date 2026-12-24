@@ -1,6 +1,7 @@
 """The rules file is checked when it is loaded, not when a caller reaches the broken part."""
 
 import copy
+import shutil
 from pathlib import Path
 
 import pytest
@@ -146,7 +147,12 @@ def test_the_validator_names_every_problem_and_exits_nonzero(tmp_path, capsys):
     bad.write_text(yaml.safe_dump(doc, sort_keys=False))
     assert validate.main([str(bad)]) == 1
     out = capsys.readouterr().out
-    assert "2 problem(s)" in out and "call.verifed" in out and "no_such_schedule" in out
+    # The file was copied without the instructions it names: those are problems too, each named with its place.
+    assert "5 problem(s)" in out and "call.verifed" in out and "no_such_schedule" in out
+    assert "agent.instructions: no file prompts/agent.md" in out and "stages.sales.instructions: no file prompts/sales.md" in out
+    shutil.copytree(ROOT / "examples" / "sales" / "prompts", tmp_path / "prompts")
+    assert validate.main([str(bad)]) == 1
+    assert "2 problem(s)" in capsys.readouterr().out
     assert validate.main([str(ROOT / "examples" / "sales" / "agent.yaml")]) == 0
 
 

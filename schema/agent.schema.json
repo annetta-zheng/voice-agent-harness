@@ -36,6 +36,7 @@
         "code": {
           "type": "object",
           "additionalProperties": false,
+          "required": ["digits", "ttl"],
           "properties": {
             "digits": { "type": "integer", "minimum": 4, "maximum": 8 },
             "ttl": { "$ref": "#/$defs/duration" }
@@ -173,7 +174,14 @@
       "required": ["description", "handler", "effect"],
       "properties": {
         "description": { "type": "string" },
-        "input": { "type": "object", "description": "JSON Schema of the arguments." },
+        "input": {
+          "type": "object",
+          "description": "JSON Schema of the arguments. The engine reads its `properties` and `required`, so those two have their usual shape.",
+          "properties": {
+            "properties": { "type": "object", "additionalProperties": { "type": ["object", "boolean"] } },
+            "required": { "type": "array", "items": { "type": "string" } }
+          }
+        },
         "handler": { "oneOf": [ { "$ref": "#/$defs/builtin" }, { "$ref": "#/$defs/http" }, { "$ref": "#/$defs/python" } ] },
         "effect": { "enum": ["read", "write", "irreversible"], "description": "irreversible: the engine runs the hold and commit path around the handler." },
         "returns": { "enum": ["items"], "description": "The reply is a list of raw item records." },

@@ -78,6 +78,21 @@ def fetch(engine, tool_def: dict, values: dict):
                            handler.get("timeout_ms", 3000) / 1000, BUDGET, auth_headers(handler))
 
 
+def read_record(rules, raw) -> tuple[dict | None, str | None]:
+    """The domain's reading of one raw record, and the one place the engine calls that function.
+
+        (item, None)     the record is whole
+        (None, None)     the domain withholds it: a field is missing or malformed
+        (None, kind)     the function raised. That is a bug in the domain's code, not bad data, and it
+                         must not become a bug in a search, a booking or a worker pass: the record is
+                         withheld like any other the engine cannot read, and the caller of this
+                         journals `kind` (the exception's class; its message can carry values)."""
+    try:
+        return rules.resolve(rules.doc["items"]["validate"])(raw), None
+    except Exception as exc:          # whatever a domain's function raises, the engine's answer is the same
+        return None, type(exc).__name__[:60]
+
+
 def is_empty(value) -> bool:
     status, body = value
     return status != 200 or not (isinstance(body, dict) and body.get("items"))
@@ -130,14 +145,17 @@ class Search(Handler):
         if status != 200 or not isinstance(body, dict):
             return envelope("failed", "record_unavailable",
                             say="I'm having trouble reaching our system. I can try again, or have someone call you back.")
-        validate = rules.resolve(rules.doc["items"]["validate"])
-        found, withheld = [], 0
+        found, withheld, unreadable = [], 0, []
         for raw in body.get("items") or []:
-            item = validate(raw)
+            item, broke = read_record(rules, raw)
+            if broke:
+                unreadable.append(broke)
             if item is None:
                 withheld += 1          # half a record is never pitched
                 continue
             found.append(upsert(conn, engine, item))
+        if unreadable:
+            j.add("record_unreadable", tool=ctx.tool, key=ctx.key, result="error", reason=unreadable[0], payload={"records": len(unreadable)})
         open_ones = []
         for row in found:
             if row["status"] != "open":

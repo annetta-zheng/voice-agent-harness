@@ -19,11 +19,17 @@ def envelope(status: str, reason: str | None = None, say: str | None = None, ask
             "next_actions": next_actions or [], "stage": stage, "quote_version": quote_version}
 
 
+# Keys no reply, journal row or notice ever carries, whatever a rules file says: the database refuses a
+# row that has one (db/schema.sql: *_hides_secrets). A rules file that asks to show one does not load
+# (rules.RESERVED_KEYS), so nothing a domain meant to show is dropped here without a word.
+ALWAYS_HIDDEN = frozenset({"code"})
+
+
 def strip(value, hidden: frozenset):
     """Remove hidden keys anywhere in a reply. The agent's view is built without them in the first
     place; this is the second line, and the database's own check is the third."""
     if isinstance(value, dict):
-        return {k: strip(v, hidden) for k, v in value.items() if k not in hidden and k != "code"}
+        return {k: strip(v, hidden) for k, v in value.items() if k not in hidden and k not in ALWAYS_HIDDEN}
     if isinstance(value, list):
         return [strip(v, hidden) for v in value]
     return value

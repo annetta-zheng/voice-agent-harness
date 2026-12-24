@@ -2,7 +2,7 @@
 COMPOSE = docker compose
 LAB     = $(COMPOSE) --profile tools run --rm lab
 
-.PHONY: up down logs demo race chaos test coverage ood design checks validate
+.PHONY: up down logs demo race race-sql chaos test coverage ood design checks validate
 
 up:        ## the whole stack: engine, workers, exporter, PostgreSQL, mock system of record
 	$(COMPOSE) up --build --detach --wait
@@ -36,6 +36,10 @@ design:    ## the design rules an import can break: one-way layers, pure readers
 
 checks:    ## the schema's own accept/reject cases, in a transaction that is rolled back
 	$(COMPOSE) exec -T db psql -q -v ON_ERROR_STOP=1 -U postgres -d harness < db/checks.sql
+
+race-sql:  ## the race in SQL alone: eight sessions insert the same hold at the same instant, in a scratch database that is dropped
+	$(COMPOSE) exec -T db sh -c 'cat > /tmp/schema.sql' < db/schema.sql
+	$(COMPOSE) exec -T -e PGUSER=postgres -e RACE_SCHEMA=/tmp/schema.sql db sh -s 8 < db/race.sh
 
 validate:  ## check the three rules files
 	$(LAB) python -m harness.validate examples/sales/agent.yaml examples/clinic/agent.yaml examples/hotel/agent.yaml

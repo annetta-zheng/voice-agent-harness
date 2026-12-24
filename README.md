@@ -29,6 +29,7 @@ mailbox are a mock, and nothing can be booked for real from this setup.
 make up        # engine, workers, exporter, PostgreSQL, mock system of record
 make demo      # a scripted call over HTTP
 make race      # eight verified callers say yes to the same load in the same instant
+make race-sql  # the same race in SQL alone: eight sessions, one hold, in a scratch database
 make chaos     # 35 failure fixtures against the stack's PostgreSQL
 make test      # unit tests, rules validation, and the fixtures as tests
 make coverage  # the same tests with line and branch coverage
@@ -39,6 +40,8 @@ make down      # stop and delete the data
 
 `EXAMPLE=clinic make up` or `EXAMPLE=hotel make up` starts the same stack on another domain
 (run `make down` first: each example seeds its own tenant).
+`make up` loads `db/schema.sql` into an empty database only. After pulling a change to the schema,
+run `make down` first; v0 has no migrations.
 
 `make demo` plays the part of the voice platform. It makes the tool calls a model would make and
 prints what the agent would say:
@@ -84,8 +87,8 @@ Four commands, and each one fails the build on its own terms:
 
 | Command | What it answers | Result on this commit |
 |---|---|---|
-| `make test` | Do the rules hold, in units and as failure fixtures against a real PostgreSQL? | 329 tests pass |
-| `make coverage` | Which lines and branches of `harness/` and `mock/` did those tests never run? | 92% (lines and branches); fails under 90% |
+| `make test` | Do the rules hold, in units and as failure fixtures against a real PostgreSQL? | 394 tests pass |
+| `make coverage` | Which lines and branches of `harness/` and `mock/` did those tests never run? | 93% (lines and branches); fails under 90% |
 | `make ood` | What happens with input nobody wrote a rule or a fixture for? | See below |
 | `make design` | Do imports still point one way, and do the pure parts stay pure? | 7 contracts kept |
 
@@ -198,7 +201,10 @@ Everything in the format is enforced by the engine; a key the engine would ignor
 format, so a typo is an error and not a silent no-op. The same check runs when the engine starts,
 and it reads further than the schema: every expression is parsed and may only name what exists
 where it is used (`subject.has_contact` in a policy, not `subjet.has_contact`), and every
-`{python: "module:function"}` target is imported. A `timeout_ms` is honoured where the engine can
+`{python: "module:function"}` target is imported. What the engine reads by name must be there
+under that name: the arguments of a builtin (`code`, `destination`), the item argument on the
+tools that book and negotiate, `{ref}` in a booking path, the instruction files, and numbers
+inside what the tables hold (rounds, codes). A `timeout_ms` is honoured where the engine can
 stop waiting (a registry lookup, a tool handler) and refused where it cannot (`items.validate`,
 a strategy), so a number in the file is never decoration.
 
@@ -228,7 +234,7 @@ It does:
 - Latency tools: one filler line per tool, a deadline after which a slow read answers `pending`,
   a read cache with single flight, and early fetch as a per-tool switch that is off by default.
 - Tenants, roles and row-level security in the schema; the engine logs in as an unprivileged role.
-- The journal as the source of traces and metrics (OpenTelemetry), plus KPI, latency and four
+- The journal as the source of traces and metrics (OpenTelemetry), plus KPI, latency and three
   alarm views in SQL. A tool call that dies inside the engine is journaled as `engine_error` and
   answered `failed`; it does not look like a refusal.
 
@@ -266,7 +272,9 @@ Every decision is a row in `harness.events`, written in the transaction that mad
 trace id is the call id, one span per tool call with its duration, result and reason) and two
 metrics. With `OTEL_EXPORTER_OTLP_ENDPOINT` set it ships OTLP over HTTP to any backend; without
 it, `docker compose logs exporter` shows the spans. Only whitelisted fields are attached: nothing
-a caller said, no addresses, no codes.
+a caller said, no addresses, no codes. The exporter walks the journal in transaction order and
+stops at the oldest transaction still open, so a row that commits late is exported late, never
+skipped.
 
 For questions a trace does not answer, ask the database:
 
@@ -275,8 +283,8 @@ select * from harness.kpi_daily;            -- calls, verified, commits, convers
 select * from harness.tool_latency_daily;   -- calls, refusals, errors, p50 and p95 per tool
 select * from harness.audit_gaps;           -- must be empty: a finished tool call without its journal row
 select * from harness.work_gaps;            -- must be empty: an unknown outcome or a handoff with no work item for a person
-select * from harness.stale_holds;          -- must be empty: a hold that should have been settled or released by now
-select * from harness.undelivered;          -- must be empty: a notice the outbox gave up on
+select * from harness.stale_holds;          -- must be empty: a hold the sweeper (at the tenant's own sweep age) or the reconciler should have moved by now
+select * from harness.undelivered;          -- a notice the outbox gave up on; not an alarm, each one also has a review item for a manager
 ```
 
 ## Without Docker
@@ -305,7 +313,7 @@ python -m evals.ood          # both parts of the out-of-distribution eval; --hea
 lint-imports                 # the design contracts
 python -m chaos.run race     # fixtures whose name contains a word
 psql -v ON_ERROR_STOP=1 -d harness -f db/checks.sql     # 179 accept/reject cases, rolled back
-db/race.sh 8                 # the race in SQL alone, in a scratch database
+db/race.sh 8                 # the race in SQL alone, in a scratch database (`make race-sql` in the stack)
 ```
 
 ## Sample data

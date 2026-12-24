@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import sys
 import time
+import traceback
 
 from . import closeout, commit, handoff, items, lifecycle
 from .config import recipient_allowed
@@ -105,7 +106,11 @@ def reconcile(engine, older_than: float = 30.0, retry_after: float = 30.0) -> di
     goes to a person. There is no branch here that sends.
 
     A read that settles nothing pushes the next one out: retry_after, then twice that, up to once
-    an hour (commit.postpone). The hold stays unknown, and on a person's list, the whole time."""
+    an hour (commit.postpone). The hold stays unknown, and on a person's list, the whole time.
+
+    One hold that cannot be settled (a bug it runs into) does not cost the others their turn: it is
+    postponed like a read that learned nothing, the rest are done, and then the error is raised, so
+    the pass is reported as failed and not as a quiet one."""
     guard = engine.rules.policy("commit_guard")
     out = {"committed": 0, "unknown": 0, "skipped": 0}
     if not guard:
@@ -117,8 +122,8 @@ def reconcile(engine, older_than: float = 30.0, retry_after: float = 30.0) -> di
                   and h.dispatched_at <= now() - make_interval(secs => %s)
                   and (h.next_check_at is null or h.next_check_at <= now())""",
             (engine.tenant_id, list(lifecycle.UNSETTLED), older_than)).fetchall()
-    validate = engine.rules.resolve(engine.rules.doc["items"]["validate"])
     method, path = items.target(guard["fresh_read"]["http"])
+    first_error = None
     for h in holds:
         try:
             status, body = read_with_retry(engine.record, method, path.format(ref=h["external_ref"]), None, 3.0, 6.0,
@@ -128,17 +133,35 @@ def reconcile(engine, older_than: float = 30.0, retry_after: float = 30.0) -> di
             with engine.db.tx() as conn:
                 commit.postpone(engine, conn, h["hold_id"], retry_after)
             continue
-        fresh = validate(body) if status == 200 else None
-        ours = fresh is not None and fresh.get("booked_key") == str(h["hold_id"]) and fresh.get("booking_ref")
-        with engine.db.tx() as conn:
-            j = Journal(engine, conn, str(h["call_id"]))
-            state = commit.settle(engine, conn, j, str(h["hold_id"]), "booked" if ours else "unknown", fresh["booking_ref"] if ours else None)
-            _tell(engine, conn, j, h, state)
-            if state in lifecycle.UNSETTLED:
+        try:
+            state = _reconcile_one(engine, h, status, body, retry_after)
+        except Exception as exc:         # raised again below, once every other hold has had its turn
+            first_error = first_error or exc
+            with engine.db.tx() as conn:
                 commit.postpone(engine, conn, h["hold_id"], retry_after)
-            j.flush()
+            continue
         out["committed" if state == lifecycle.Hold.COMMITTED else "unknown"] += 1
+    if first_error is not None:
+        raise first_error
     return out
+
+
+def _reconcile_one(engine, h: dict, status: int, body, retry_after: float) -> str:
+    """Settle one hold from what the system of record answered. Returns the state the hold has now."""
+    fresh, broke = items.read_record(engine.rules, body) if status == 200 else (None, None)
+    ours = fresh is not None and fresh.get("booked_key") == str(h["hold_id"]) and fresh.get("booking_ref")
+    with engine.db.tx() as conn:
+        j = Journal(engine, conn, str(h["call_id"]))
+        state = commit.settle(engine, conn, j, str(h["hold_id"]), "booked" if ours else "unknown", fresh["booking_ref"] if ours else None)
+        _tell(engine, conn, j, h, state)
+        if state in lifecycle.UNSETTLED:
+            commit.postpone(engine, conn, h["hold_id"], retry_after)
+        if broke and not conn.execute("select 1 from events where tenant_id = %s and call_id = %s and type = 'record_unreadable' "
+                                      "and payload->>'hold_id' = %s limit 1", (engine.tenant_id, h["call_id"], str(h["hold_id"]))).fetchone():
+            # Said once per hold: the reconciler comes back to it for as long as it is unsettled.
+            j.add("record_unreadable", item_id=h["item_id"], result="error", reason=broke, payload={"hold_id": str(h["hold_id"])})
+        j.flush()
+    return state
 
 
 def resolve(engine, hold_id: str, outcome: str, booking_ref: str | None, member_id: str) -> dict:
@@ -214,8 +237,24 @@ def close_orphans(engine, idle: float | None = None) -> int:
 
 
 def run_once(engine) -> dict:
-    return {"holds_released": sweep_holds(engine), "reconciled": reconcile(engine), "invocations_finished": sweep_invocations(engine),
-            "outbox": deliver_outbox(engine), "orphans_closed": close_orphans(engine)}
+    """One pass of every job. A job that raises does not cost the others their turn: its place in the
+    result says {"error": kind}, the traceback goes to stderr, and `failed` names it."""
+    jobs = {"holds_released": sweep_holds, "reconciled": reconcile, "invocations_finished": sweep_invocations,
+            "outbox": deliver_outbox, "orphans_closed": close_orphans}
+    out = {}
+    for name, job in jobs.items():
+        try:
+            out[name] = job(engine)
+        except Exception as exc:          # reported below and by `failed`; the next job still runs
+            print(f"worker job {name} failed: {exc!r}", file=sys.stderr, flush=True)
+            traceback.print_exc(file=sys.stderr)
+            out[name] = {"error": type(exc).__name__}
+    return out
+
+
+def failed(result: dict) -> list[str]:
+    """The jobs of one pass that raised."""
+    return [name for name, value in result.items() if isinstance(value, dict) and "error" in value]
 
 
 def _resolve_command(engine, args: list[str]) -> int:
@@ -243,20 +282,18 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["resolve"]:
         return _resolve_command(engine, argv[1:])
     if "--once" in argv:
-        print(run_once(engine))
-        return 0
+        result = run_once(engine)
+        print(result)
+        return 1 if failed(result) else 0
     print("workers running", flush=True)
     while True:
-        try:
-            result = run_once(engine)
-            if any(v for v in result.values() if v not in (0, {"sent": 0, "failed": 0, "dead": 0}, {"committed": 0, "unknown": 0, "skipped": 0})):
-                print(result, flush=True)
-        except Exception as exc:          # a bad pass must not stop the next one
-            print(f"worker pass failed: {exc!r}", file=sys.stderr, flush=True)
+        result = run_once(engine)         # each job is fenced in there: a bad one stops neither the others nor the next pass
+        if any(v for v in result.values() if v not in (0, {"sent": 0, "failed": 0, "dead": 0}, {"committed": 0, "unknown": 0, "skipped": 0})):
+            print(result, flush=True)
         time.sleep(5)
 
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
 
-__all__ = ["sweep_holds", "sweep_invocations", "reconcile", "resolve", "deliver_outbox", "close_orphans", "run_once", "handoff"]
+__all__ = ["sweep_holds", "sweep_invocations", "reconcile", "resolve", "deliver_outbox", "close_orphans", "run_once", "failed", "handoff"]

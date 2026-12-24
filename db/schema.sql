@@ -272,6 +272,11 @@ create table events (
   duration_ms     integer check (duration_ms >= 0),
   payload         jsonb not null default '{}',
   at              timestamptz not null default now(),
+  -- The transaction that wrote the row. event_id is handed out at insert and a transaction may commit
+  -- long after, so ids do not arrive in order: a reader that walks the journal by event_id alone passes
+  -- a row that is not there yet and never comes back for it. The exporter walks (txid, event_id) and
+  -- stops at the oldest transaction still open (harness/exporter.py).
+  txid            xid8 not null default pg_current_xact_id(),
   foreign key (tenant_id, call_id) references calls (tenant_id, call_id),
   foreign key (tenant_id, item_id) references items (tenant_id, item_id),
   foreign key (tenant_id, call_id, invocation_key) references tool_invocations,
@@ -282,6 +287,7 @@ create table events (
 create index events_by_item on events (tenant_id, item_id, event_id) where item_id is not null;
 create index events_by_invocation on events (tenant_id, call_id, invocation_key) where invocation_key is not null;
 create index events_by_day on events (tenant_id, at);
+create index events_in_commit_order on events (tenant_id, txid, event_id);
 
 create function events_are_append_only() returns trigger language plpgsql as $$
 begin
@@ -550,11 +556,17 @@ create view work_gaps with (security_invoker = true) as
      and not exists (select 1 from work_items w
                       where w.tenant_id = c.tenant_id and w.call_id = c.call_id and w.kind = c.outcome);
 
+-- A hold nobody moved on. Never sent: the sweeper releases it at the tenant's own age
+-- (settings.hold_sweep_after_seconds, the number workers.sweep_holds reads) and runs every few
+-- seconds, so a minute past that age means the sweeper is not running. A fixed age here would ring
+-- for every tenant that set a longer one. Sent: the reconciler takes it after 30 seconds.
 create view stale_holds with (security_invoker = true) as
-  select tenant_id, hold_id, item_id, call_id, state, dispatches, created_at, dispatched_at
-    from holds
-   where (state = 'held' and dispatches = 0 and created_at < now() - interval '2 minutes')
-      or (state = 'held' and dispatches = 1 and dispatched_at < now() - interval '2 minutes');
+  select h.tenant_id, h.hold_id, h.item_id, h.call_id, h.state, h.dispatches, h.created_at, h.dispatched_at
+    from holds h
+   where (h.state = 'held' and h.dispatches = 0
+          and h.created_at < now() - make_interval(secs => 60 + coalesce(
+                (select s.value from settings s where s.tenant_id = h.tenant_id and s.key = 'hold_sweep_after_seconds'), 120)::float8))
+      or (h.state = 'held' and h.dispatches = 1 and h.dispatched_at < now() - interval '2 minutes');
 
 -- Notices that will not be tried again. Not an alarm (a bad address is not a broken invariant),
 -- but nobody should have to query the outbox to learn that a confirmation never arrived: each

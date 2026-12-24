@@ -1,7 +1,11 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # voice-agent-harness: the race, at the database, with real concurrent sessions.
 #
 #   db/race.sh [callers]        default 8; uses PGHOST / PGPORT / PGUSER like psql does
+#   make race-sql               the same, in the stack's database container (CI runs this)
+#
+# Plain sh, so it also runs where there is no bash (the PostgreSQL image). RACE_SCHEMA names the
+# schema file when the script is not run from its own folder.
 #
 # Scenario 1: N verified callers have each agreed a price on the same item and said yes.
 #             All N try to take the hold at the same moment, each in its own session.
@@ -10,15 +14,15 @@
 #             Expected: exactly one ledger row; every other delivery finds it.
 #
 # Runs in its own scratch database and drops it afterwards.
-set -euo pipefail
+set -eu
 n="${1:-8}"
 db="vah_race_$$"
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+schema="${RACE_SCHEMA:-$(cd "$(dirname "$0")" && pwd)/schema.sql}"
 out="$(mktemp -d)"
 trap 'dropdb --if-exists "$db" >/dev/null 2>&1; rm -rf "$out"' EXIT
 
 createdb "$db"
-psql -q -v ON_ERROR_STOP=1 -1 -d "$db" -f "$here/schema.sql" >/dev/null
+psql -q -v ON_ERROR_STOP=1 -1 -d "$db" -f "$schema" >/dev/null
 
 psql -q -v ON_ERROR_STOP=1 -d "$db" -v n="$n" >/dev/null <<'SQL'
 set search_path = harness, public;
@@ -40,8 +44,10 @@ begin
     insert into challenges (challenge_id, tenant_id, call_id, destination, destination_source, code_hmac, send_no, status, expires_at)
     values (ch, t, c, 'desk' || i || '@carrier.example', 'on_file', decode(repeat('ab', 32), 'hex'), 1, 'verified', now() + interval '10 minutes');
     update calls set verified_at = now(), verified_challenge_id = ch, verified_challenge_status = 'verified', stage = 'sales', past_gate = true where call_id = c;
-    insert into negotiations (negotiation_id, tenant_id, subject_id, item_id, call_id, direction, limit_price, last_counter, agreed_price, quote_version, state)
-    values (ng, t, s, it, c, 'buy', 2300, 2100 + i, 2100 + i, 1, 'agreed');
+    -- A negotiation starts open (the trigger refuses anything else); the agreement is a move.
+    insert into negotiations (negotiation_id, tenant_id, subject_id, item_id, call_id, direction, limit_price, last_offer, quote_version)
+    values (ng, t, s, it, c, 'buy', 2300, 2000, 0);
+    update negotiations set state = 'agreed', last_counter = 2100 + i, agreed_price = 2100 + i, quote_version = 1 where negotiation_id = ng;
     insert into heard_values (tenant_id, call_id, kind, field, raw_text, readings, value, status, read_back_text, read_back_at, confirmed_words, confirmed_at)
     values (t, c, 'confirmation', 'commit_terms', 'yes book it', '["yes"]', 'yes', 'confirmed', 'terms read back', now(), 'yes book it', now())
     returning heard_id into h;
@@ -89,7 +95,7 @@ rows="$(psql -Atq -d "$db" -c "select count(*) from harness.tool_invocations")"
 echo "hold race:       $n callers -> $won won, $lost refused (23505), $other other; active holds on the item: $active"
 echo "redelivery race: $n deliveries -> $ran ran the handler, $((n - ran)) found the ledger row; ledger rows: $rows"
 
-if [[ "$won" == 1 && "$lost" == "$((n - 1))" && "$other" == 0 && "$active" == 1 && "$ran" == 1 && "$rows" == 1 ]]; then
+if [ "$won" = 1 ] && [ "$lost" = "$((n - 1))" ] && [ "$other" = 0 ] && [ "$active" = 1 ] && [ "$ran" = 1 ] && [ "$rows" = 1 ]; then
   echo "PASS"
 else
   echo "FAIL"; cat "$out"/hold.* "$out"/inv.*; exit 1

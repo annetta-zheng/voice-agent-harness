@@ -29,7 +29,7 @@ def read_offer(raw: dict) -> dict | None:
         local = datetime.fromisoformat(raw["check_in"]).replace(tzinfo=ZoneInfo(raw["tz"]))
         posted, floor = Decimal(str(raw["posted_total"])), Decimal(str(raw["floor_total"]))
         nights = int(raw["nights"])
-    except (ValueError, KeyError, ArithmeticError):
+    except (ValueError, KeyError, TypeError, ArithmeticError):      # TypeError: a field of the wrong type, e.g. a number for a time zone
         return None
     if not 0 < floor <= posted or nights <= 0:
         return None

@@ -30,7 +30,7 @@ def read_slot(raw: dict) -> dict | None:
         return None
     try:
         local = datetime.fromisoformat(raw["starts_at"]).replace(tzinfo=ZoneInfo(raw["tz"]))
-    except (ValueError, KeyError):
+    except (ValueError, KeyError, TypeError):      # TypeError: a field of the wrong type, e.g. a number for a time zone
         return None
     return {
         "ref": raw["slot_id"],
